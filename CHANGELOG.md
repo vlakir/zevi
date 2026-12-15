@@ -18,3 +18,9 @@ GitHub, not here.
 - CI that follows stable Zed releases, builds, tests and publishes
   attested releases; automatic patch porting with provider failover;
   installer and verifying updater (T001).
+
+### Security
+- CI runs patch code only as unprivileged accounts that cannot modify the
+  toolchain, the tools used by later root steps, log directories or the
+  smoke-test tools; artifacts are collected without symlinks; port-agent
+  attempts are bounded by a watchdog (T012).

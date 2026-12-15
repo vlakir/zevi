@@ -213,10 +213,10 @@ def prune_releases(releases, keep):
             reverse=True,
         )
         executables = running_executables()
-    except OSError as error:
+        keep_old = int(os.environ.get("ZEVI_KEEP_OLD_RELEASES", KEEP_OLD_RELEASES))
+    except (OSError, ValueError) as error:
         print(f"update-release: warning: not pruning old releases: {error}", file=sys.stderr)
         return
-    keep_old = int(os.environ.get("ZEVI_KEEP_OLD_RELEASES", KEEP_OLD_RELEASES))
     for path in others[keep_old:]:
         prefix = str(path.resolve()) + os.sep
         if any(exe.startswith(prefix) for exe in executables):

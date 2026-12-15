@@ -21,7 +21,10 @@ command -v uv >/dev/null || printf 'ci-tests: warning: uv is not on PATH; the uv
 toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
 [[ -n $toolchain ]] || die "upstream rust-toolchain.toml does not pin a Rust version"
 export RUSTUP_TOOLCHAIN=$toolchain
-rustup toolchain install "$toolchain" --profile minimal --component clippy --no-self-update
+# CI installs the toolchain beforehand as root (read-only for this account).
+if [[ ${ZEVI_TOOLCHAIN_PREINSTALLED:-} != 1 ]]; then
+    rustup toolchain install "$toolchain" --profile minimal --component clippy --no-self-update
+fi
 export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
 
 run() {

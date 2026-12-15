@@ -114,10 +114,12 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates git curl zstd procps
           # The workspace belongs to the runner user, the container runs as root.
           git config --global --add safe.directory '*'
-          mkdir -p /mnt/zevi/logs /mnt/zevi/out
+          # /mnt/zevi and logs/ stay root-owned: the build account cannot
+          # plant symlinks where logs are written or uploaded from.
+          install -d -m 0755 /mnt/zevi /mnt/zevi/logs
           # Patch code (build scripts, proc macros, the built binaries) runs
           # as this account via scripts/run-isolated: no access to the step
-          # environment or root's processes.
+          # environment or root's processes, no write access to tools.
           useradd --create-home --shell /bin/bash zevibuild
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,10 +144,22 @@ jobs:
       - name: Build bundle (scripts/build-release -> upstream script/bundle-linux)
         run: |
           set -o pipefail
-          chown -R zevibuild: /mnt/zevi
-          CARGO_BUILD_JOBS=$(nproc)
-          export CARGO_BUILD_JOBS
-          scripts/run-isolated zevibuild -- scripts/build-release "$ZED_TAG" /mnt/zevi/out/zevi.app 2>&1 |
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          # The build account owns only its working directories.
+          for dir in build-cargo target cache out; do
+            install -d -o zevibuild -g zevibuild "/mnt/zevi/$dir"
+            chown -R zevibuild: "/mnt/zevi/$dir"
+          done
+          # T012: the build account must not be able to modify root-owned tooling or logs.
+          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs; do
+            if runuser -u zevibuild -- test -w "$path"; then
+              echo "::error::zevibuild can write to $path"
+              exit 1
+            fi
+          done
+          CARGO_BUILD_JOBS=$(nproc) CARGO_HOME=/mnt/zevi/build-cargo ZEVI_TOOLCHAIN_PREINSTALLED=1 \
+            PATH=/mnt/zevi/cargo/bin:$PATH \
+            scripts/run-isolated zevibuild -- scripts/build-release "$ZED_TAG" /mnt/zevi/out/zevi.app 2>&1 |
             tee /mnt/zevi/logs/bundle.log
       - name: Package release files
         id: dist
@@ -154,9 +168,13 @@ jobs:
           ARTIFACT: ${{ inputs.artifact }}-bundle
         run: |
           set -euo pipefail
+          # Root after patch code ran: fixed PATH, no build-account processes
+          # left while the output is read.
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
           mkdir -p dist
           clis=(/mnt/zevi/out/zevi.app/bin/*)
           version_line=$(scripts/run-isolated zevibuild -- "${clis[0]}" --version)
+          scripts/stop-user zevibuild
           zed_commit=$(grep -oE '\b[0-9a-f]{40}\b' <<<"$version_line" | head -n1)
           epoch=$(git log -1 --format=%ct)
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
@@ -173,7 +191,7 @@ jobs:
           echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
       - name: Stop leftover processes of the build account
         if: always()
-        run: scripts/stop-user zevibuild
+        run: PATH=/usr/sbin:/usr/bin:/sbin:/bin scripts/stop-user zevibuild
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact }}-bundle
@@ -193,6 +211,7 @@ jobs:
         if: success() && inputs.patches-artifact == '' && steps.target-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
           # Keep compiled dependencies, drop final binaries and debug files.
           find /mnt/zevi/target -path '*/release/incremental' -prune -exec rm -rf {} +
           find /mnt/zevi/target -maxdepth 3 -type f \( -name '*.dbg' -o -name '*.tar.gz' -o -name '*.gz' \) -delete
@@ -210,9 +229,9 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            /mnt/zevi/cargo/registry/index
-            /mnt/zevi/cargo/registry/cache
-            /mnt/zevi/cargo/git/db
+            /mnt/zevi/build-cargo/registry/index
+            /mnt/zevi/build-cargo/registry/cache
+            /mnt/zevi/build-cargo/git/db
           key: ${{ steps.env.outputs.registry-cache-key }}
 
   cargo-tests:
@@ -247,7 +266,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates git curl zstd procps
           # The workspace belongs to the runner user, the container runs as root.
           git config --global --add safe.directory '*'
-          mkdir -p /mnt/zevi/logs
+          install -d -m 0755 /mnt/zevi /mnt/zevi/logs
           useradd --create-home --shell /bin/bash zevibuild
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -267,21 +286,34 @@ jobs:
       - name: cargo test and clippy of the patched crates (scripts/ci-tests)
         run: |
           set -o pipefail
-          # uv must be reachable for the unprivileged account.
+          # uv must be reachable (read-only) for the unprivileged account.
           install -m 0755 "$(command -v uv)" /usr/local/bin/uv
-          chown -R zevibuild: /mnt/zevi
-          scripts/run-isolated zevibuild -- scripts/ci-tests /mnt/zevi/src 2>&1 | tee /mnt/zevi/logs/cargo-tests.log
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          for dir in build-cargo target-tests src cache; do
+            install -d -o zevibuild -g zevibuild "/mnt/zevi/$dir"
+            chown -R zevibuild: "/mnt/zevi/$dir"
+          done
+          # T012: the build account must not be able to modify root-owned tooling or logs.
+          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs; do
+            if runuser -u zevibuild -- test -w "$path"; then
+              echo "::error::zevibuild can write to $path"
+              exit 1
+            fi
+          done
+          CARGO_HOME=/mnt/zevi/build-cargo ZEVI_TOOLCHAIN_PREINSTALLED=1 \
+            PATH=/mnt/zevi/cargo/bin:/usr/local/bin:$PATH \
+            scripts/run-isolated zevibuild -- scripts/ci-tests /mnt/zevi/src 2>&1 | tee /mnt/zevi/logs/cargo-tests.log
       - name: Stop leftover processes of the build account
         if: always()
-        run: scripts/stop-user zevibuild
+        run: PATH=/usr/sbin:/usr/bin:/sbin:/bin scripts/stop-user zevibuild
       - name: Save Cargo registry (trusted builds only)
         if: success() && inputs.patches-artifact == '' && steps.env.outputs.registry-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            /mnt/zevi/cargo/registry/index
-            /mnt/zevi/cargo/registry/cache
-            /mnt/zevi/cargo/git/db
+            /mnt/zevi/build-cargo/registry/index
+            /mnt/zevi/build-cargo/registry/cache
+            /mnt/zevi/build-cargo/git/db
           key: ${{ steps.env.outputs.registry-cache-key }}
       - name: Upload test log
         if: always()
@@ -317,16 +349,27 @@ jobs:
             libxkbcommon-x11-0 libx11-xcb1 libxcb1 libfontconfig1 libwayland-client0 libasound2t64
       # The editor under test is built from (possibly agent-written) patches:
       # it runs as an account without sudo that cannot read the runner's
-      # home, environment or process memory (tokens).
+      # home, environment or process memory (tokens). $SMOKE and the tools
+      # in $SMOKE/bin belong to root; the account owns only app/ and the
+      # screenshot directories.
       - name: Unpack bundle for the smoke-test account
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           sudo useradd --create-home --shell /bin/bash zevismoke
           chmod o-rwx "$HOME"
-          sudo install -d -o zevismoke -m 0755 "$SMOKE" "$SMOKE/app" "$SMOKE/bin"
-          sudo install -m 0755 scripts/gui-smoke scripts/stop-user "$SMOKE/bin/"
-          sudo tar -xzf dist/zevi-linux-x86_64.tar.gz -C "$SMOKE/app"
-          sudo chown -R zevismoke: "$SMOKE/app"
+          sudo install -d -m 0755 "$SMOKE" "$SMOKE/bin"
+          sudo install -d -o zevismoke -g zevismoke -m 0755 "$SMOKE/app" "$SMOKE/smoke" "$SMOKE/smoke-run-file"
+          sudo install -m 0755 scripts/gui-smoke "$SMOKE/bin/"
+          sudo install -m 0644 dist/zevi-linux-x86_64.tar.gz "$SMOKE/bin/"
+          # Unpacked by the account itself: the archive cannot write elsewhere.
+          sudo -u zevismoke tar -xzf "$SMOKE/bin/zevi-linux-x86_64.tar.gz" -C "$SMOKE/app"
+          # T012: the smoke account must not be able to replace root-owned tooling.
+          for path in "$SMOKE" "$SMOKE/bin" "$SMOKE/bin/gui-smoke" scripts/stop-user; do
+            if sudo -u zevismoke test -w "$path"; then
+              echo "::error::zevismoke can write to $path"
+              exit 1
+            fi
+          done
       - name: Window appears and the editor stays alive
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
@@ -340,16 +383,26 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           ZED_ALLOW_EMULATED_GPU: '1'
         run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 5 --run-file --artifacts "$SMOKE/smoke-run-file" "$SMOKE/app/zevi.app"
-      - name: Stop leftover processes of the smoke-test account
+      # Copy only regular files and directories (no symlinks, devices or
+      # FIFOs) into a runner-owned directory, after the account is stopped,
+      # and upload the copy: upload-artifact follows symlinks.
+      - name: Collect screenshots and logs
         if: always()
-        run: sudo "$SMOKE/bin/stop-user" zevismoke
+        run: |
+          sudo scripts/stop-user zevismoke
+          mkdir -p "$RUNNER_TEMP/gui-smoke"
+          for dir in smoke smoke-run-file; do
+            if [[ -d $SMOKE/$dir ]]; then
+              sudo rsync -r --no-links --no-specials --no-devices --no-perms --no-owner --no-group \
+                "$SMOKE/$dir/" "$RUNNER_TEMP/gui-smoke/$dir/"
+            fi
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/gui-smoke"
       - name: Upload screenshots and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact }}-logs-gui-smoke
-          path: |
-            /tmp/zevi-smoke/smoke
-            /tmp/zevi-smoke/smoke-run-file
+          path: ${{ runner.temp }}/gui-smoke
           if-no-files-found: ignore
           retention-days: 14

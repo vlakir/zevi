@@ -70,23 +70,24 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          /mnt/zevi/cargo/registry/index
-          /mnt/zevi/cargo/registry/cache
-          /mnt/zevi/cargo/git/db
+          /mnt/zevi/build-cargo/registry/index
+          /mnt/zevi/build-cargo/registry/cache
+          /mnt/zevi/build-cargo/git/db
         key: ${{ steps.keys.outputs.registry }}
         restore-keys: |
           zevi-main-registry-v3-${{ inputs.zed-tag }}-${{ github.job }}-
           zevi-main-registry-v3-${{ inputs.zed-tag }}-
           zevi-main-registry-v3-
 
-    - name: Install build dependencies (pinned rustup, upstream script/linux)
+    # Everything here runs as root before any patch code. rustup, cargo/bin
+    # and the toolchain stay root-owned and read-only for the build account;
+    # $CARGO_HOME/bin is deliberately not added to GITHUB_PATH (steps that run
+    # patch code pass it explicitly to scripts/run-isolated).
+    - name: Install build dependencies and the toolchain (root, read-only)
       shell: bash
       env:
         ZED_TAG: ${{ inputs.zed-tag }}
       run: |
         set -euo pipefail
-        # A pinned, checksum-verified rustup; script/linux then keeps it.
         scripts/install-rustup
-        export PATH="$CARGO_HOME/bin:$PATH"
-        scripts/ci-setup-linux "$ZED_TAG"
-        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        PATH="$CARGO_HOME/bin:$PATH" scripts/ci-setup-linux --toolchain "$ZED_TAG"

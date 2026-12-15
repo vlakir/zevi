@@ -43,16 +43,6 @@ Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
   a terminal with a running process (#20051), hungry backspace (#5056),
   clickable breadcrumbs (#5272, #9996). Each becomes its own task and patch
   when taken. Acceptance per item: spec, tests, upstream status re-checked.
-- **T012** — [2026-12-15] Harden port builds against cache poisoning
-  (final T001 review P1–P3): toolchain and `cargo/bin` installed by root and
-  read-only for `zevibuild`; root steps after patch code use a fixed
-  `PATH` and absolute tool paths; gui-smoke directories and `stop-user`
-  owned by root; uploaded log/artifact directories not writable by isolated
-  accounts and copied without symlinks; port-agent watchdog for detached
-  children, `OSError` around the agent start; `run-isolated` drops
-  `*TOKEN*`; `ZEVI_KEEP_OLD_RELEASES` parsed inside `try`; correct
-  "Residual risk" in `docs/CI.md`. Acceptance: each path covered by a test
-  or a workflow assertion; reviewed by a non-author.
 - **T013** — [2026-12-15] OpenCode integration (T013–T018 are opt-in and
   must stay small, local patches per `CONCEPT.md`; each spec explains how
   it avoids becoming an upstream-merge burden): "Send to OpenCode" — selection, file,

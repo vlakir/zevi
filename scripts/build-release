@@ -142,8 +142,12 @@ toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+
 # Use the upstream compiler without installing IDE-only components such as
 # clippy and rust-analyzer from the directory override on every clean build.
 export RUSTUP_TOOLCHAIN=$toolchain
-rustup toolchain install "$toolchain" --profile minimal --no-self-update --component rust-src \
-    --target wasm32-wasip2,wasm32-unknown-unknown
+# CI installs the toolchain beforehand as root (ci-setup-linux --toolchain)
+# and runs this script as an account that may only read RUSTUP_HOME.
+if [[ ${ZEVI_TOOLCHAIN_PREINSTALLED:-} != 1 ]]; then
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update --component rust-src \
+        --target wasm32-wasip2,wasm32-unknown-unknown
+fi
 rust_version=$(rustc --version)
 [[ $rust_version == "rustc $toolchain "* ]] || die "expected Rust $toolchain, got $rust_version"
 ZED_BUILD_CARGO=$(rustup which cargo)

@@ -9,26 +9,33 @@
 # runner's processes, and gets no sudo. Only build-related variables pass.
 # Run it as root (container jobs, uses runuser) or with passwordless sudo.
 set -euo pipefail
+# The caller's PATH is only forwarded to the command; this script's own tools
+# come from fixed system directories.
+forward_path=${PATH:-/usr/bin:/bin}
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 die() { printf 'run-isolated: %s\n' "$*" >&2; exit 2; }
 [[ $# -ge 3 && $2 == -- ]] || die "usage: ${0##*/} USER -- COMMAND [ARGS...]"
 user=$1
 shift 2
 [[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid user name: $user"
-home=$(getent passwd "$user" | cut -d: -f6) || die "no such user: $user"
+home=$(/usr/bin/getent passwd "$user" | /usr/bin/cut -d: -f6) || die "no such user: $user"
 [[ -n $home ]] || die "user $user has no home directory"
 
-vars=("HOME=$home" "USER=$user" "LOGNAME=$user")
+vars=("HOME=$home" "USER=$user" "LOGNAME=$user" "PATH=$forward_path")
 while IFS= read -r name; do
     case $name in
-        PATH|LANG|LC_ALL|TERM|TZ|CC|CXX|LLD|ZED_TAG|ZED_ALLOW_EMULATED_GPU|VK_ICD_FILENAMES|\
+        # Never forward credentials, even if an allowed prefix matches.
+        *TOKEN*|*SECRET*|*PASSWORD*|*_KEY|PATH) ;;
+        LANG|LC_ALL|TERM|TZ|CC|CXX|LLD|ZED_TAG|ZED_ALLOW_EMULATED_GPU|VK_ICD_FILENAMES|\
         RUSTUP_HOME|RUSTUP_TOOLCHAIN|XDG_CACHE_HOME|GITHUB_ACTIONS|\
         CARGO_*|ZEVI_*|CMAKE_BUILD_PARALLEL_LEVEL)
             vars+=("$name=${!name}") ;;
     esac
 done < <(compgen -e)
 
-if [[ $(id -u) == 0 ]]; then
-    exec runuser -u "$user" -- env -i "${vars[@]}" "$@"
+if [[ $(/usr/bin/id -u) == 0 ]]; then
+    exec /usr/sbin/runuser -u "$user" -- /usr/bin/env -i "${vars[@]}" "$@"
 fi
-exec sudo -n -u "$user" -- env -i "${vars[@]}" "$@"
+exec /usr/bin/sudo -n -u "$user" -- /usr/bin/env -i "${vars[@]}" "$@"
