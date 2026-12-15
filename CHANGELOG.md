@@ -12,6 +12,9 @@ GitHub, not here.
 ### Fixed
 - CI builds on Ubuntu 20.04 use clang-18 / ld.lld-18 like upstream and a
   pinned CMake 3.31 (wasmtime needs 3.18+) (T004).
+- `stop-user` really kills the build account's processes on Ubuntu 20.04
+  (procps `kill -KILL -1` segfaults there; use bash's builtin) and CI
+  containers run with `--init` (T004).
 
 ### Added
 - Zevi rebranding of the Linux build: name, icon, data directories,
