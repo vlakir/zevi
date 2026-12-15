@@ -11,6 +11,12 @@
 <!-- Links to the Zed issues / discussions this answers, their reactions,
      and the maintainers' position. Why this is a patch and not upstream. -->
 
+## 0.1 Who benefits (required)
+
+<!-- Which users gain from this and how many (upstream reactions are a
+     signal). How it behaves for users without the related tool or setup.
+     No assumptions about one person's machines, paths or workflow. -->
+
 ## 1. Overview
 
 <!-- 2-4 sentences about the feature. What it is and why it is

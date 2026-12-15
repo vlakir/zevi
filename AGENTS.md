@@ -119,6 +119,16 @@ understandable from a fresh clone.
 
 ## Project-specific rules
 
+- **Features are for everyone.** Zevi is a public product, not a personal
+  setup. Every feature must be useful to many users and must not assume
+  the maintainers' environment: no hard-coded host names, paths, accounts,
+  services, operating-system setups or personal workflows. Anything
+  environment-specific is discovered (for example from `~/.ssh/config` or
+  project files) or configured, with sensible defaults. Integrations with
+  particular tools or methodologies (an AI agent, a task-board format) are
+  opt-in and invisible when unused. A spec states who benefits and how the
+  feature behaves for users who do not have the tool. Backlog items written
+  earlier are checked against this rule when they are taken.
 - The product name is **Zevi**. "Zed" refers only to the upstream editor
   and its services. Follow https://zed.dev/brand: never imply an official
   connection, never use the Zed logo, never add "zed" as a search keyword
