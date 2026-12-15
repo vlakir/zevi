@@ -5,7 +5,8 @@ another task lands here with its own T-ID instead of growing the current
 change. Order matters: the top is next. When an item is taken, it moves to
 `BOARD.md` (and to a spec for a feature) and is removed from here.
 
-Format: `- **T<NNN>** — [<date found>] description — context`
+Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
+`— context` (where it came from).
 
 ## Items
 
@@ -14,6 +15,8 @@ Format: `- **T<NNN>** — [<date found>] description — context`
   `scripts/lint`; scripts stay standard-library only; `unittest` stays, no
   coverage threshold. Acceptance: `scripts/lint` runs both with zero
   errors locally and in CI; no new lint exceptions without discussion.
+- **T005** — [2026-12-15] Milestone 0.1.0 with retrospective after the
+  first automated release has been installed and used.
 - **T006** — [2026-12-15] Save with sudo: saving a file without write
   permission asks for the administrator password and writes it through a
   privileged helper (zed#13259). Acceptance: spec; works for existing and
@@ -40,5 +43,46 @@ Format: `- **T<NNN>** — [<date found>] description — context`
   a terminal with a running process (#20051), hungry backspace (#5056),
   clickable breadcrumbs (#5272, #9996). Each becomes its own task and patch
   when taken. Acceptance per item: spec, tests, upstream status re-checked.
-- **T005** — [2026-12-15] Milestone 0.1.0 with retrospective after the
-  first automated release has been installed and used.
+- **T012** — [2026-12-15] Harden port builds against cache poisoning
+  (final T001 review P1–P3): toolchain and `cargo/bin` installed by root and
+  read-only for `zevibuild`; root steps after patch code use a fixed
+  `PATH` and absolute tool paths; gui-smoke directories and `stop-user`
+  owned by root; uploaded log/artifact directories not writable by isolated
+  accounts and copied without symlinks; port-agent watchdog for detached
+  children, `OSError` around the agent start; `run-isolated` drops
+  `*TOKEN*`; `ZEVI_KEEP_OLD_RELEASES` parsed inside `try`; correct
+  "Residual risk" in `docs/CI.md`. Acceptance: each path covered by a test
+  or a workflow assertion; reviewed by a non-author.
+- **T013** — [2026-12-15] OpenCode integration (T013–T018 are opt-in and
+  must stay small, local patches per `CONCEPT.md`; each spec explains how
+  it avoids becoming an upstream-merge burden): "Send to OpenCode" — selection, file,
+  diagnostic or a failed run configuration ("Fix with OpenCode") is sent
+  to the current session of a running OpenCode server over its HTTP API.
+  Acceptance: spec; server URL and session choice in settings; off by
+  default; works without OpenCode installed (action hidden); tests with a
+  fake server.
+- **T014** — [2026-12-15] OpenCode: Zevi as an MCP server — open files,
+  selection, LSP diagnostics, definitions/references, run configurations
+  (list, run, output), open file at line. Acceptance: spec; local-only
+  transport, opt-in; OpenCode connects with a documented config; tests.
+- **T015** — [2026-12-15] OpenCode: status bar indicator (session busy/idle,
+  model, pending permission requests) with approving permissions from a
+  Zevi notification and an "agent finished" toast. Acceptance: spec; no
+  polling storm (event stream); tests with a fake server.
+- **T016** — [2026-12-15] OpenCode: review an external agent's changes as a
+  multibuffer diff since the start of the turn/session, accept or reject
+  hunks. Acceptance: spec; works for edits made outside Zevi; tests.
+- **T017** — [2026-12-15] Task board for projects that use the dreamteam
+  methodology (a Zevi patch, shown only when the files exist): Board panel for `BOARD.md` /
+  `BACKLOG.md`, "Start task" (worktree `.worktrees/T<NNN>-slug`, branch,
+  OpenCode session with the task as prompt, Zevi window on the worktree),
+  task switcher. Acceptance: spec; works on projects without dreamteam
+  files (panel hidden); tests.
+- **T018** — [2026-12-15] Remote development hosts: "Open on Remote
+  Host…" opens a project on any SSH host (picked from `~/.ssh/config` or
+  Zed's saved connections, no host names hard-coded) over Zed's remote
+  development; run configurations, OpenCode (T013–T016) and the MCP tools
+  (T014) run on the remote host while the UI stays local. Acceptance: spec;
+  works with any reachable Linux x86_64 SSH host including jump hosts; run
+  configurations resolve interpreters and project managers on the remote;
+  tested against a container SSH host.
