@@ -9,6 +9,10 @@ GitHub, not here.
 
 ## [Unreleased]
 
+### Fixed
+- CI builds on Ubuntu 20.04 use clang-18 / ld.lld-18 like upstream and a
+  pinned CMake 3.31 (wasmtime needs 3.18+) (T004).
+
 ### Added
 - Zevi rebranding of the Linux build: name, icon, data directories,
   disabled Zed auto-update (T001).

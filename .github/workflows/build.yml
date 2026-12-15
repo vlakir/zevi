@@ -45,6 +45,10 @@ env:
   XDG_CACHE_HOME: /mnt/zevi/cache
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  # Same compiler and linker as upstream's Linux release job.
+  CC: clang-18
+  CXX: clang++-18
+  LLD: /usr/bin/ld.lld-18
 
 jobs:
   unit:
@@ -151,7 +155,7 @@ jobs:
             chown -R zevibuild: "/mnt/zevi/$dir"
           done
           # T012: the build account must not be able to modify root-owned tooling or logs.
-          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs; do
+          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs /opt/cmake/bin /usr/bin; do
             if runuser -u zevibuild -- test -w "$path"; then
               echo "::error::zevibuild can write to $path"
               exit 1
@@ -294,7 +298,7 @@ jobs:
             chown -R zevibuild: "/mnt/zevi/$dir"
           done
           # T012: the build account must not be able to modify root-owned tooling or logs.
-          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs; do
+          for path in /mnt/zevi /mnt/zevi/cargo/bin /mnt/zevi/rustup /mnt/zevi/logs /opt/cmake/bin /usr/bin; do
             if runuser -u zevibuild -- test -w "$path"; then
               echo "::error::zevibuild can write to $path"
               exit 1

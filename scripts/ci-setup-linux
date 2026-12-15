@@ -63,7 +63,29 @@ chmod +x "$work/linux"
 # when rustup is missing.
 (cd "$work" && ./linux)
 apt_retry install -y -q --no-install-recommends llvm-18
-for tool in clang-18 clang++-18 ld.lld-18 llvm-objcopy-18 musl-gcc; do
+
+# Ubuntu 20.04 ships CMake 3.16; wasmtime's C API build needs CMake 3.18+
+# (file(CONFIGURE)). Upstream's release runners provide a newer CMake, so
+# install a pinned, checksum-verified Kitware build over the distro one.
+cmake_version=3.31.10
+cmake_sha256=3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7
+cmake_archive=$work/cmake.tar.gz
+curl -fsSL --retry 5 -o "$cmake_archive" \
+    "https://github.com/Kitware/CMake/releases/download/v$cmake_version/cmake-$cmake_version-linux-x86_64.tar.gz"
+printf '%s  %s\n' "$cmake_sha256" "$cmake_archive" | sha256sum -c --quiet -
+rm -rf /opt/cmake
+install -d -m 0755 /opt/cmake
+tar -xzf "$cmake_archive" -C /opt/cmake --strip-components=1 --no-same-owner
+chmod -R go-w,a+rX /opt/cmake
+for tool in cmake ctest cpack; do
+    if [[ -e /usr/bin/$tool && ! -L /usr/bin/$tool ]]; then
+        dpkg-divert --local --rename --add "/usr/bin/$tool" >/dev/null
+    fi
+    ln -sfn "/opt/cmake/bin/$tool" "/usr/bin/$tool"
+done
+cmake_version_line=$(cmake --version | head -n 1)
+[[ $cmake_version_line == "cmake version $cmake_version" ]] || die "CMake $cmake_version is not active"
+for tool in clang-18 clang++-18 ld.lld-18 llvm-objcopy-18 musl-gcc cmake; do
     command -v "$tool" >/dev/null || die "$tool is missing after setup"
 done
 if $with_toolchain; then
