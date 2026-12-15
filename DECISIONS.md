@@ -6,6 +6,20 @@ links to the old one, which is marked "Superseded by <date>". Newest first.
 
 ## Decisions
 
+### 2026-12-15 — Features must be generally useful
+
+- **Context:** Zevi started from one user's needs (PyCharm-style run
+  configurations, OpenCode, a remote dev host). It is a public project.
+- **Decision:** every feature is designed for many users: environment
+  details are discovered or configured, tool-specific integrations are
+  opt-in, and specs name the audience.
+- **Alternatives:** shipping the owner's setup and generalising later —
+  rejected: hard-coded assumptions leak into patches and are expensive to
+  remove once released.
+- **Consequences:** slightly more design work per feature (settings,
+  discovery, behaviour without the tool); reviews reject owner-specific
+  assumptions.
+
 ### 2026-12-15 — Name "Zevi", own icon and data directories
 
 - **Context:** public binaries of a modified Zed must not look like

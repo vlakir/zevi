@@ -67,17 +67,21 @@ Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
   transport, opt-in; OpenCode connects with a documented config; tests.
 - **T015** — [2026-12-15] OpenCode: status bar indicator (session busy/idle,
   model, pending permission requests) with approving permissions from a
-  Zevi notification and an "agent finished" toast. Acceptance: spec; no
-  polling storm (event stream); tests with a fake server.
-- **T016** — [2026-12-15] OpenCode: review an external agent's changes as a
+  Zevi notification and an "agent finished" toast. Acceptance: spec; off by
+  default and hidden when no OpenCode server is configured; no polling
+  storm (event stream); tests with a fake server.
+- **T016** — [2026-12-15] Review an external agent's changes as a
   multibuffer diff since the start of the turn/session, accept or reject
-  hunks. Acceptance: spec; works for edits made outside Zevi; tests.
-- **T017** — [2026-12-15] Task board for projects that use the dreamteam
-  methodology (a Zevi patch, shown only when the files exist): Board panel for `BOARD.md` /
-  `BACKLOG.md`, "Start task" (worktree `.worktrees/T<NNN>-slug`, branch,
-  OpenCode session with the task as prompt, Zevi window on the worktree),
-  task switcher. Acceptance: spec; works on projects without dreamteam
-  files (panel hidden); tests.
+  hunks. Acceptance: spec; agent-agnostic (any tool that edits files, not
+  only OpenCode); off by default; works for edits made outside Zevi; tests.
+- **T017** — [2026-12-15] Markdown task board: a panel for projects that
+  keep tasks in Markdown files (the dreamteam `BOARD.md` / `BACKLOG.md`
+  format first), "Start task" creates a worktree and branch from the task
+  and opens Zevi on it, optionally starting an agent session (OpenCode
+  first) with the task as prompt; task switcher. Acceptance: spec; opt-in
+  setting; file names, task ID pattern and worktree location configurable
+  with dreamteam defaults; full functionality without any agent installed;
+  tests.
 - **T018** — [2026-12-15] Remote development hosts: "Open on Remote
   Host…" opens a project on any SSH host (picked from `~/.ssh/config` or
   Zed's saved connections, no host names hard-coded) over Zed's remote
