@@ -11,9 +11,28 @@ die() { printf 'stop-user: %s\n' "$*" >&2; exit 1; }
 user=$1
 [[ $(/usr/bin/id -u) == 0 ]] || die "must run as root"
 /usr/bin/id -u "$user" >/dev/null 2>&1 || exit 0
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    /usr/bin/pgrep -u "$user" >/dev/null || exit 0
-    /usr/sbin/runuser -u "$user" -- /usr/bin/kill -KILL -1 2>/dev/null || true
+uid=$(/usr/bin/id -u "$user")
+# A process belongs to the account if its real or effective uid is the
+# account's (kill -1 signals by real/saved uid, ps -u filters by effective).
+# Zombies (state Z) are already dead: in a container without an init process
+# nobody reaps them, so they do not count. A failing ps is an error, never
+# "no processes".
+alive() {
+    local table
+    table=$(/usr/bin/ps -e -o ruid=,euid=,stat=) || die "ps failed"
+    /usr/bin/awk -v uid="$uid" '($1 == uid || $2 == uid) && $3 !~ /^Z/ { found = 1 }
+        END { exit !found }' <<<"$table"
+}
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    alive || exit 0
+    # bash's builtin kill: procps kill 3.3.16 (Ubuntu 20.04) segfaults on
+    # "kill -KILL -1". The killing shell is itself a victim, so its exit
+    # status is 137 by design; success is judged by alive() only. env -i: the
+    # account gets no environment from this root step.
+    /usr/sbin/runuser -u "$user" -- /usr/bin/env -i /bin/bash --noprofile --norc -c 'kill -KILL -1' || true
+    # SIGKILL is delivered asynchronously: wait a little, longer each time
+    # (0.1 s to 1 s, bounded).
+    /usr/bin/sleep "$((attempt / 10)).$((attempt % 10))"
 done
-/usr/bin/pgrep -u "$user" >/dev/null && die "processes of $user survive kill -KILL -1"
+alive && die "processes of $user survive kill -KILL -1"
 exit 0
