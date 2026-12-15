@@ -15,6 +15,16 @@ Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
   `scripts/lint`; scripts stay standard-library only; `unittest` stays, no
   coverage threshold. Acceptance: `scripts/lint` runs both with zero
   errors locally and in CI; no new lint exceptions without discussion.
+- **T019** — [2026-12-15] First-run import from Zed: when Zevi starts
+  with no settings of its own and a Zed configuration exists, offer to
+  copy settings, keymap, themes and installed extensions (never move or
+  modify Zed's files). Acceptance: spec; one prompt, remembered answer;
+  also available as a command; tests with a fake home.
+- **T020** — [2026-12-15] Installer prerequisites: `install` and
+  `update-release` check that `gh` supports `gh attestation verify`
+  (2.49+; some distributions ship older packages) and that it is logged
+  in, and print how to get a current `gh` instead of a raw usage error.
+  Acceptance: tests for old/missing/unauthenticated `gh`; README updated.
 - **T005** — [2026-12-15] Milestone 0.1.0 with retrospective after the
   first automated release has been installed and used.
 - **T006** — [2026-12-15] Save with sudo: saving a file without write

@@ -11,21 +11,15 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## To Do
 
-- **T004** — First real CI run on GitHub.
-  Acceptance: `update.yml` publishes a `v1.32.0-zevi.1` release with a
-  verified attestation within the 6-hour job limit; if the build does not
-  fit, the pipeline is reduced and the decision recorded.
-
 ## Doing
-
-- **T001** — Initial Zevi: rebranding and run configurations patches, CI,
-  installer and updater, methodology files; first publication.
-  Acceptance: repository public on GitHub; series applies to v1.32.0;
-  unit tests and lint pass; review findings for the CI addressed before
-  provider secrets are added.
 
 ## Done
 
+- **T001** — Initial Zevi: rebranding and run configurations patches, CI,
+  installer and updater, methodology files; first publication.
+- **T004** — First real CI run: `v1.32.0-zevi.1` published with a verified
+  attestation (bundle ~40 min on a GitHub-hosted runner); fixed the
+  compiler/linker, CMake and `stop-user` on Ubuntu 20.04.
 - **T012** — Harden port builds against cache poisoning (P1–P3 of the T001 review).
 - **T003** — Research long-open popular Zed requests: ranked candidates
   in `docs/candidates.md`; features became T006–T011.
