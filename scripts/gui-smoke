@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# GUI smoke test of an application bundle in a private Xvfb server.
+#
+# usage: gui-smoke [--seconds N] [--timeout N] [--run-file] [--artifacts DIR] APP_DIR
+#
+# Checks, in an isolated HOME/XDG environment with its own --user-data-dir:
+#   1. the CLI starts the editor and a visible top-level window of the editor
+#      process appears within --timeout seconds;
+#   2. the editor stays alive for --seconds more;
+#   3. with --run-file (experimental): runs a project script through the
+#      project panel's "Run '<file>'" context menu entry and waits for the
+#      file the script writes.
+# Software Vulkan (lavapipe) is used when no VK_ICD_FILENAMES is given.
+set -euo pipefail
+export LC_ALL=C
+
+prog=${0##*/}
+die() { printf '%s: FAIL: %s\n' "$prog" "$*" >&2; exit 1; }
+log() { printf '%s: %s\n' "$prog" "$*" >&2; }
+
+seconds=20
+timeout=120
+run_file=false
+artifacts=
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --seconds) seconds=$2; shift 2 ;;
+        --timeout) timeout=$2; shift 2 ;;
+        --run-file) run_file=true; shift ;;
+        --artifacts) artifacts=$2; shift 2 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -*) die "unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+[[ $# == 1 ]] || die "usage: $prog [--seconds N] [--timeout N] [--run-file] [--artifacts DIR] APP_DIR"
+[[ $seconds =~ ^[1-9][0-9]*$ && $timeout =~ ^[1-9][0-9]*$ ]] || die "--seconds and --timeout must be positive integers"
+app=$(realpath -e -- "$1") || die "no application bundle: $1"
+for tool in Xvfb xdotool timeout tail pgrep; do
+    command -v "$tool" >/dev/null || die "missing tool: $tool"
+done
+
+clis=("$app"/bin/*)
+[[ ${#clis[@]} == 1 && -x ${clis[0]} ]] || die "expected exactly one CLI in $app/bin"
+cli=${clis[0]}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/zevi-gui-smoke.XXXXXXXX")
+[[ -n $artifacts ]] || artifacts=$tmp/artifacts
+mkdir -p -- "$artifacts"
+artifacts=$(realpath -- "$artifacts")
+xvfb_pid=
+app_pid=
+cleanup() {
+    local status=$?
+    if [[ -n $app_pid ]] && kill -0 "$app_pid" 2>/dev/null; then
+        pkill -TERM -P "$app_pid" 2>/dev/null || true
+        kill -TERM "$app_pid" 2>/dev/null || true
+        timeout 10 tail --pid="$app_pid" -f /dev/null || kill -KILL "$app_pid" 2>/dev/null || true
+    fi
+    if [[ -n $xvfb_pid ]]; then
+        kill -TERM "$xvfb_pid" 2>/dev/null || true
+        wait "$xvfb_pid" 2>/dev/null || true
+    fi
+    if [[ $status != 0 && -s $artifacts/editor.log ]]; then
+        log "last editor log lines:"
+        tail -n 40 -- "$artifacts/editor.log" >&2 || true
+    fi
+    rm -rf -- "$tmp"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+screenshot() {
+    if command -v import >/dev/null; then
+        import -display "$DISPLAY" -window root "$artifacts/$1.png" 2>/dev/null || true
+    fi
+}
+
+# Isolated user environment: nothing from the caller's profile is used.
+home=$tmp/home
+mkdir -p -- "$home" "$tmp/runtime" "$tmp/user-data/config"
+chmod 700 -- "$tmp/runtime"
+# Trust the throwaway project (no Restricted Mode prompt) and keep the run
+# offline-friendly and quiet.
+cat >"$tmp/user-data/config/settings.json" <<'JSON'
+{
+  "session": { "trust_all_worktrees": true },
+  "auto_install_extensions": { "html": false },
+  "telemetry": { "diagnostics": false, "metrics": false }
+}
+JSON
+project=$tmp/zevi-smoke-project
+mkdir -p -- "$project"
+cat >"$project/hello.sh" <<'SH'
+#!/bin/sh
+printf 'zevi run file ok\n' > "$(dirname -- "$0")/run-file.out"
+SH
+chmod +x -- "$project/hello.sh"
+printf '# Zevi GUI smoke test\n' >"$project/README.md"
+
+export HOME=$home
+export XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share
+export XDG_CACHE_HOME=$home/.cache XDG_STATE_HOME=$home/.local/state
+export XDG_RUNTIME_DIR=$tmp/runtime
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+if [[ -z ${VK_ICD_FILENAMES:-} && -f /usr/share/vulkan/icd.d/lvp_icd.json ]]; then
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+fi
+export ZED_ALLOW_EMULATED_GPU=1
+log "Vulkan ICD: ${VK_ICD_FILENAMES:-system default}"
+
+# Xvfb picks a free display and reports it through the fifo.
+mkfifo -- "$tmp/display"
+Xvfb -displayfd 9 -screen 0 1600x1000x24 -nolisten tcp -noreset 9>"$tmp/display" \
+    >"$artifacts/xvfb.log" 2>&1 &
+xvfb_pid=$!
+read -r -t 30 display_number <"$tmp/display" || die "Xvfb did not start (see xvfb.log)"
+[[ $display_number =~ ^[0-9]+$ ]] || die "unexpected Xvfb display: $display_number"
+export DISPLAY=:$display_number
+log "Xvfb on $DISPLAY"
+
+log "starting $cli --foreground"
+"$cli" --foreground --user-data-dir "$tmp/user-data" "$project" >"$artifacts/editor.log" 2>&1 &
+app_pid=$!
+
+# The CLI runs the editor as a child process; its window carries _NET_WM_PID.
+window=
+deadline=$((SECONDS + timeout))
+while [[ -z $window ]]; do
+    kill -0 "$app_pid" 2>/dev/null || die "the application exited before showing a window"
+    (( SECONDS < deadline )) || { screenshot timeout; die "no editor window within ${timeout}s"; }
+    for pid in $(pgrep -P "$app_pid" || true) "$app_pid"; do
+        # --sync blocks until a matching window is mapped; bounded per process.
+        window=$(timeout 5 xdotool search --sync --onlyvisible --pid "$pid" 2>/dev/null | head -n1) || true
+        [[ -z $window ]] || { editor_pid=$pid; break; }
+    done
+done
+log "window $window ($(xdotool getwindowname "$window" 2>/dev/null || echo '?')) from pid $editor_pid"
+screenshot window
+
+# Alive check: tail --pid returns early only if the process exits.
+if timeout "$seconds" tail --pid="$editor_pid" -f /dev/null; then
+    die "the editor exited within ${seconds}s after showing its window"
+fi
+log "editor alive for ${seconds}s"
+screenshot alive
+
+if $run_file; then
+    # Keyboard only, no coordinates or fixed sleeps: every key is sent after
+    # the window content has settled (three identical consecutive captures,
+    # status bar excluded) and must visibly change it. Steps: focus the
+    # project panel, select hello.sh (entries are sorted: root, hello.sh,
+    # README.md), open the context menu with the Menu key and choose
+    # "Run 'hello.sh'" (entry number ZEVI_SMOKE_RUN_ITEM, default 6, in the
+    # v1.32 project panel menu).
+    command -v import >/dev/null || die "--run-file needs ImageMagick's import"
+    eval "$(xdotool getwindowgeometry --shell "$window")"
+    content_hash() {
+        # Skip the title bar and the status bar (spinners, notifications).
+        import -display "$DISPLAY" -window "$window" -crop "${WIDTH}x$((HEIGHT - 80))+0+40" rgb:- 2>/dev/null | md5sum
+    }
+    settle() {
+        local a=1 b=2 c=3 settle_deadline=$((SECONDS + 30))
+        until [[ $a == "$b" && $b == "$c" ]]; do
+            a=$b b=$c c=$(content_hash)
+            (( SECONDS < settle_deadline )) || { screenshot not-settled; die "window content never settled"; }
+        done
+        printf '%s\n' "$c"
+    }
+    send() {
+        local expect=$1 before change_deadline
+        shift
+        before=$(settle)
+        xdotool key --window "$window" --clearmodifiers "$@"
+        [[ $expect == change ]] || return 0
+        change_deadline=$((SECONDS + 10))
+        while [[ $(content_hash) == "$before" ]]; do
+            (( SECONDS < change_deadline )) || { screenshot "no-reaction"; die "no visible reaction to: $*"; }
+        done
+    }
+    xdotool windowfocus --sync "$window" 2>/dev/null || true
+    send any ctrl+shift+e            # project_panel::ToggleFocus (may not repaint)
+    send change Home Down            # select hello.sh
+    screenshot project-panel
+    send change Menu                 # project_panel::OpenContextMenu
+    screenshot context-menu
+    downs=()
+    for ((i = 0; i < ${ZEVI_SMOKE_RUN_ITEM:-6}; i++)); do downs+=(Down); done
+    send change "${downs[@]}"
+    screenshot run-item
+    send any Return
+    run_deadline=$((SECONDS + ${ZEVI_SMOKE_RUN_TIMEOUT:-30}))
+    while [[ ! -s $project/run-file.out ]]; do
+        if (( SECONDS >= run_deadline )); then
+            screenshot run-file-timeout
+            die "Run File did not run hello.sh in time"
+        fi
+        # Bounded wait that also fails fast if the editor dies.
+        if timeout 1 tail --pid="$editor_pid" -f /dev/null; then
+            die "the editor exited during Run File"
+        fi
+    done
+    [[ -f $project/.zed/tasks.json ]] || die "Run File did not create .zed/tasks.json"
+    grep -q 'hello.sh' "$project/.zed/tasks.json" || die ".zed/tasks.json does not mention hello.sh"
+    cp -- "$project/.zed/tasks.json" "$artifacts/tasks.json"
+    log "Run File executed hello.sh and saved a run configuration"
+    screenshot run-file
+fi
+
+log "PASS"

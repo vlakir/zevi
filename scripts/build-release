@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Build the patched Linux application, without installing it or publishing anything.
+#
+# Applies patches/series with scripts/apply-patches, then runs upstream's
+# script/bundle-linux and checks the resulting bundle. Used by CI and by
+# `update-release --build-local`.
+set -euo pipefail
+
+die() { printf 'build-release: %s\n' "$*" >&2; exit 1; }
+log() { printf 'build-release: %s\n' "$*" >&2; }
+
+[[ $# == 2 ]] || die "usage: ${0##*/} TAG OUT_DIR"
+tag=$1
+[[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-pre)?$ ]] || die "expected an upstream release tag (e.g. v1.32.0), got '$tag'"
+version=${BASH_REMATCH[1]}
+expected_channel=stable
+[[ $tag != *-pre ]] || expected_channel=preview
+[[ -n $2 ]] || die "OUT_DIR must not be empty"
+out=$(realpath -ms -- "$2")
+check_output() {
+    local contents
+    [[ ! -L $out ]] || die "OUT_DIR must not be a symlink: $out"
+    if [[ -e $out ]]; then
+        [[ -d $out ]] || die "OUT_DIR is not a directory: $out"
+        contents=$(find "$out" -mindepth 1 -maxdepth 1 -printf x -quit) ||
+            die "cannot inspect OUT_DIR: $out"
+        [[ -z $contents ]] || die "OUT_DIR must be empty: $out"
+    fi
+}
+check_output
+
+[[ $(uname -s) == Linux ]] || die "the upstream bundle must be built on Linux"
+arch=$(uname -m)
+case $arch in
+    x86_64|aarch64) ;;
+    *) die "unsupported Linux architecture: $arch" ;;
+esac
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+[[ -s $repo/patches/series ]] || die "missing patch series: $repo/patches/series"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/zevi/build
+[[ $cache == /* ]] || die "XDG_CACHE_HOME must be absolute"
+export CARGO_HOME=${CARGO_HOME:-$cache/cargo}
+export RUSTUP_HOME=${RUSTUP_HOME:-$cache/rustup}
+export PATH="$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+[[ $CARGO_BUILD_JOBS =~ ^[1-9][0-9]*$ ]] || die "CARGO_BUILD_JOBS must be a positive integer"
+export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-$CARGO_BUILD_JOBS}
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+[[ ! -v RUSTFLAGS && ! -v CARGO_ENCODED_RUSTFLAGS ]] ||
+    die "unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS; upstream bundle linker flags must stay active"
+
+for tool in git curl jq rustup flock tar gzip ldd envsubst pkg-config cmake make musl-gcc; do
+    command -v "$tool" >/dev/null || die "missing build tool: $tool (see upstream script/linux for $tag)"
+done
+for module in alsa fontconfig xkbcommon-x11 wayland-client; do
+    pkg-config --exists "$module" || die "missing development files for $module (pkg-config)"
+done
+cc=$(command -v "${CC:-clang-18}" || { [[ ! -v CC ]] && command -v clang; }) ||
+    die "missing clang (or executable named by CC)"
+if [[ $cc == *clang-18 ]]; then
+    cxx=$(command -v "${CXX:-clang++-18}") || die "missing clang++-18 (or executable named by CXX)"
+else
+    cxx=$(command -v "${CXX:-clang++}") || die "missing clang++ (or executable named by CXX)"
+fi
+lld=${LLD:-$("$cc" -print-prog-name=ld.lld)}
+lld=$(command -v "$lld") || die "missing ld.lld; set LLD to its absolute path"
+lld=$(realpath -s -- "$lld")
+# Prefer the objcopy matching clang-18: an older unversioned llvm-objcopy (as
+# on Ubuntu 20.04) does not understand sections produced by newer LLVM.
+objcopy=$(command -v llvm-objcopy-18 || command -v llvm-objcopy) || die "missing llvm-objcopy"
+
+target=${ZEVI_TARGET_DIR:-$cache/target-$arch}
+[[ $target == /* ]] || die "ZEVI_TARGET_DIR must be absolute"
+mkdir -p -- "$target/release" "$cache"
+exec 9>"$cache/build.lock"
+flock -n 9 || die "another build owns $cache/build.lock"
+work=$(mktemp -d -- "$cache/work.XXXXXXXX")
+stage=
+cleanup() {
+    [[ -z $stage ]] || rm -rf -- "$stage"
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+src=$work/zed
+# Use one snapshot of the series and the branding icons for the whole build.
+cp -R -- "$repo/patches" "$work/patches"
+mkdir -p -- "$work/branding"
+if [[ -d $repo/branding/resources ]]; then
+    cp -R -- "$repo/branding/resources" "$work/branding/resources"
+fi
+"$repo/scripts/apply-patches" --patches-dir "$work/patches" --branding-dir "$work/branding/resources" \
+    --report "$work/apply.report" "$tag" "$src" ||
+    die "the patch series does not apply to $tag (see above)"
+commit=$(sed -n 's/^base_commit=//p' "$work/apply.report")
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "apply-patches did not report the upstream commit"
+cd -- "$src"
+log "source $tag ($commit) + $(git rev-list --count "$commit..HEAD") patch(es)"
+# Branding may adjust the bundle script and resources; the toolchain stays upstream's.
+git diff --quiet "$commit" HEAD -- rust-toolchain.toml rust-toolchain .cargo ||
+    die "patches must not change the upstream Rust toolchain or Cargo configuration"
+# Keep HEAD at the upstream commit with the patches staged: build.rs and the
+# bundle script embed `git rev-parse HEAD`, which must name the Zed release.
+git reset -q --soft "$commit"
+[[ -s Cargo.lock && -x script/bundle-linux ]] || die "no upstream Linux bundle or lockfile at $tag"
+[[ $(<crates/zed/RELEASE_CHANNEL) == "$expected_channel" ]] || die "upstream release channel does not match $tag"
+
+# A patch may add an edge between in-tree crates (e.g. title_bar to
+# tasks_ui). Keep all package identities and every external package's lock
+# entry byte-for-byte pinned; only local packages' dependency lists may change.
+resolved_packages() {
+    awk '
+        function emit() {
+            if (entry !~ /\nsource = "/) sub(/\ndependencies = \[[^]]*\]/, "", entry)
+            printf "%s", entry
+        }
+        /^\[\[package\]\]$/ { emit(); entry = "" }
+        { entry = entry $0 "\n" }
+        END { emit() }
+    '
+}
+git show "$commit:Cargo.lock" | resolved_packages > "$work/upstream.lock"
+resolved_packages < Cargo.lock > "$work/patched.lock"
+cmp -s "$work/upstream.lock" "$work/patched.lock" ||
+    die "patches must not change upstream locked package identities or external resolutions"
+
+# Worktree is disposable; Cargo and the pinned WASI SDK can reuse the shared target.
+# Keep upstream's relative target path: some bundle helpers assume it is `target`.
+ln -s -- "$target" target
+unset CARGO_TARGET_DIR
+mkdir -- "$work/bin"
+rustup_bin=$(command -v rustup)
+ln -s -- "$rustup_bin" "$work/bin/rustc"
+ln -s -- "$objcopy" "$work/bin/llvm-objcopy"
+export PATH="$work/bin:$PATH"
+unset RUSTUP_TOOLCHAIN RUSTC ZED_COMMIT_SHA SENTRY_AUTH_TOKEN REMOTE_SERVER_TARGET
+toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
+[[ -n $toolchain ]] || die "upstream rust-toolchain.toml does not pin a Rust version"
+# Use the upstream compiler without installing IDE-only components such as
+# clippy and rust-analyzer from the directory override on every clean build.
+export RUSTUP_TOOLCHAIN=$toolchain
+rustup toolchain install "$toolchain" --profile minimal --no-self-update --component rust-src \
+    --target wasm32-wasip2,wasm32-unknown-unknown
+rust_version=$(rustc --version)
+[[ $rust_version == "rustc $toolchain "* ]] || die "expected Rust $toolchain, got $rust_version"
+ZED_BUILD_CARGO=$(rustup which cargo)
+export ZED_BUILD_CARGO
+
+# Upstream owns the bundle/link/asset recipe. Add Cargo's missing --locked
+# to its workspace commands (and the pinned cargo-about installation).
+cat >"$work/bin/cargo" <<'SH'
+#!/usr/bin/env bash
+set -eu
+global=()
+while [[ ${1:-} == --config ]]; do
+    global+=("$1" "$2")
+    shift 2
+done
+case ${1:-} in
+    build|rustc|metadata|install)
+        subcommand=$1
+        shift
+        for arg in "$@"; do
+            [[ $arg != -- ]] || break
+            if [[ $arg == --locked || $arg == --frozen ]]; then
+                exec "$ZED_BUILD_CARGO" "${global[@]}" "$subcommand" "$@"
+            fi
+        done
+        exec "$ZED_BUILD_CARGO" "${global[@]}" "$subcommand" --locked "$@"
+        ;;
+    *) exec "$ZED_BUILD_CARGO" "${global[@]}" "$@" ;;
+esac
+SH
+chmod +x -- "$work/bin/cargo"
+[[ $(script/get-crate-version zed) == "$version" ]] || die "Zed's workspace version does not match $tag"
+cargo --config .cargo/bundle-config.toml metadata --format-version 1 \
+    --filter-platform "$arch-unknown-linux-gnu" >/dev/null
+
+# Cap lld itself as well as Cargo jobs; the final Zed link can still be
+# memory intensive. Cargo profile overrides (e.g. CARGO_PROFILE_RELEASE_LTO)
+# and limits placed on this process by the caller are inherited.
+export ZED_BUILD_LLD=$lld
+cat >"$work/bin/limited-lld" <<'SH'
+#!/usr/bin/env bash
+set -eu
+if [[ ${1:-} == --version ]]; then
+    exec "$ZED_BUILD_LLD" "$@"
+fi
+exec "$ZED_BUILD_LLD" "--threads=$CARGO_BUILD_JOBS" "$@"
+SH
+chmod +x -- "$work/bin/limited-lld"
+export CC=$cc CXX=$cxx LLD=$work/bin/limited-lld
+
+# Upstream's updater would replace the patched build with stock Zed.
+export ZED_UPDATE_EXPLANATION="Updates for this build are managed by Zevi (scripts/update-release)."
+if [[ -x script/download-wasi-sdk ]]; then
+    script/download-wasi-sdk
+fi
+args=()
+if grep -q -- '--skip-sentry' script/bundle-linux; then
+    args+=(--skip-sentry)
+fi
+# The archive name follows the (possibly rebranded) bundle script.
+find "$target/release" -maxdepth 1 -name "*-linux-$arch.tar.gz" -delete
+log "bundling $tag with $rust_version, $CARGO_BUILD_JOBS Cargo jobs"
+script/bundle-linux "${args[@]}"
+if ! git diff --exit-code -- Cargo.lock; then
+    die "build changed the patched upstream Cargo.lock"
+fi
+mapfile -t archives < <(find "$target/release" -maxdepth 1 -name "*-linux-$arch.tar.gz")
+[[ ${#archives[@]} == 1 && -s ${archives[0]} ]] ||
+    die "expected exactly one bundle archive in $target/release, found ${#archives[@]}"
+archive=${archives[0]}
+
+# Stage on the output filesystem; do not merge into an existing installation.
+parent=$(dirname -- "$out")
+mkdir -p -- "$parent"
+stage=$(mktemp -d -- "$parent/.zevi-build.XXXXXXXX")
+# Commit the output with its normal bundle permissions, not mktemp's mode.
+chmod 755 -- "$stage"
+tar -xzf "$archive" -C "$stage" --no-same-owner --strip-components=1
+# Names come from the bundle (branding renames them), not from this script.
+one() {
+    local what=$1
+    shift
+    [[ $# == 1 && -e $1 ]] || die "expected exactly one $what in the bundle, found: $*"
+    printf '%s\n' "$1"
+}
+cli=$(one "CLI in bin/" "$stage"/bin/*)
+editor=$(one "editor in libexec/" "$stage"/libexec/*-editor)
+desktop=$(one "desktop entry" "$stage"/share/applications/*.desktop)
+[[ -x $cli && -x $editor && -s $stage/licenses.md ]] || die "incomplete upstream application bundle"
+icon=$(sed -n 's/^Icon=//p' "$desktop" | head -n1)
+[[ $icon =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected Icon= in ${desktop##*/}: '$icon'"
+for asset in \
+    "share/icons/hicolor/512x512/apps/$icon.png" \
+    "share/icons/hicolor/1024x1024/apps/$icon.png"; do
+    [[ -s $stage/$asset ]] || die "missing bundle resource: $asset"
+done
+deps=$(LC_ALL=C ldd "$editor")
+[[ $deps != *'not found'* ]] || die "bundle has missing editor libraries: $deps"
+cli_version=$("$cli" --version)
+[[ $cli_version == *" $version $commit "* &&
+   $cli_version == *" – $(realpath -- "$editor")" ]] ||
+    die "unexpected bundle version or editor path: $cli_version"
+
+check_output
+mv -T -- "$stage" "$out"
+stage=
+log "ready: $out ($tag, $commit)"

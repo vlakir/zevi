@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run a command as an unprivileged account with an allow-listed environment.
+#
+# usage: run-isolated USER -- COMMAND [ARGS...]
+#
+# CI uses it for everything that executes patch code (cargo build scripts,
+# proc macros, tests, the built editor): the command cannot read the step's
+# environment (ACTIONS_RUNTIME_TOKEN, GITHUB_TOKEN, ...) or the memory of the
+# runner's processes, and gets no sudo. Only build-related variables pass.
+# Run it as root (container jobs, uses runuser) or with passwordless sudo.
+set -euo pipefail
+
+die() { printf 'run-isolated: %s\n' "$*" >&2; exit 2; }
+[[ $# -ge 3 && $2 == -- ]] || die "usage: ${0##*/} USER -- COMMAND [ARGS...]"
+user=$1
+shift 2
+[[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "invalid user name: $user"
+home=$(getent passwd "$user" | cut -d: -f6) || die "no such user: $user"
+[[ -n $home ]] || die "user $user has no home directory"
+
+vars=("HOME=$home" "USER=$user" "LOGNAME=$user")
+while IFS= read -r name; do
+    case $name in
+        PATH|LANG|LC_ALL|TERM|TZ|CC|CXX|LLD|ZED_TAG|ZED_ALLOW_EMULATED_GPU|VK_ICD_FILENAMES|\
+        RUSTUP_HOME|RUSTUP_TOOLCHAIN|XDG_CACHE_HOME|GITHUB_ACTIONS|\
+        CARGO_*|ZEVI_*|CMAKE_BUILD_PARALLEL_LEVEL)
+            vars+=("$name=${!name}") ;;
+    esac
+done < <(compgen -e)
+
+if [[ $(id -u) == 0 ]]; then
+    exec runuser -u "$user" -- env -i "${vars[@]}" "$@"
+fi
+exec sudo -n -u "$user" -- env -i "${vars[@]}" "$@"

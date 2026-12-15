@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Install (or remove) Zevi for the current user from verified GitHub releases.
+#
+#   install [--repo OWNER/NAME] [--enable-timer] [--no-update]
+#   install --uninstall
+#
+# Installs into ~/.local/share/zevi-releases:
+#   bin/update-release, bin/launch   copies of this checkout's scripts
+#   releases/, current               verified releases (scripts/update-release)
+# plus ~/.config/zevi-releases/update.conf (release repository, default
+# vlakir/zevi), a desktop entry whose icon comes from the installed bundle,
+# the `zevi` command in ~/.local/bin and the user units zevi-update.service
+# and .timer (the timer is enabled only with --enable-timer).
+# The editor's own data (~/.config/zevi, ~/.local/share/zevi) is created by
+# Zevi itself and is never touched, also not by --uninstall.
+set -euo pipefail
+
+prog=${0##*/}
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 1; }
+log() { printf '%s: %s\n' "$prog" "$*" >&2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+
+repo=
+enable_timer=false
+update=true
+uninstall=false
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --repo) [[ $# -ge 2 ]] || die "--repo needs a value"; repo=$2; shift 2 ;;
+        --repo=*) repo=${1#--repo=}; shift ;;
+        --enable-timer) enable_timer=true; shift ;;
+        --no-update) update=false; shift ;;
+        --uninstall) uninstall=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown argument: $1 (see --help)" ;;
+    esac
+done
+[[ $(id -u) != 0 ]] || die "run as an ordinary user without sudo"
+
+src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+[[ $data_home == /* && $config_home == /* ]] || die "XDG_DATA_HOME and XDG_CONFIG_HOME must be absolute"
+data=$data_home/zevi-releases
+config=$config_home/zevi-releases/update.conf
+default_repo=vlakir/zevi
+units=$config_home/systemd/user
+applications=$data_home/applications
+local_bin=$HOME/.local/bin
+managed_key=X-Zevi-Managed
+
+have_user_systemd() {
+    command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1
+}
+
+managed_desktop_files() {
+    [[ -d $applications ]] || return 0
+    grep -lx -- "$managed_key=true" "$applications"/*.desktop 2>/dev/null || true
+}
+
+remove_command_links() {
+    local link
+    for link in "$local_bin"/*; do
+        [[ -L $link && $(readlink -- "$link") == "$data/bin/launch" ]] || continue
+        rm -f -- "$link"
+        log "removed $link"
+    done
+}
+
+if $uninstall; then
+    if have_user_systemd; then
+        systemctl --user disable --now zevi-update.timer >/dev/null 2>&1 || true
+        systemctl --user stop zevi-update.service >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$units/zevi-update.service" "$units/zevi-update.timer"
+    have_user_systemd && systemctl --user daemon-reload || true
+    while IFS= read -r file; do
+        [[ -n $file ]] || continue
+        rm -f -- "$file"
+        log "removed $file"
+    done < <(managed_desktop_files)
+    command -v update-desktop-database >/dev/null && update-desktop-database -q "$applications" 2>/dev/null || true
+    remove_command_links
+    if [[ -d $data ]]; then
+        rm -rf -- "${data:?}/releases" "${data:?}/bin"
+        rm -f -- "$data/current" "$data/update.lock"
+        rmdir -- "$data" 2>/dev/null || log "kept unexpected files in $data"
+    fi
+    rm -f -- "$config"
+    rmdir -- "${config%/*}" 2>/dev/null || true
+    log "Zevi uninstalled (editor settings and data in ~/.config/zevi and ~/.local/share/zevi are kept)"
+    exit 0
+fi
+
+# Repository: --repo, the existing config, this checkout's GitHub origin, or the default.
+if [[ -z $repo && -f $config ]]; then
+    repo=$(sed -nE 's/^[[:space:]]*repo[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\1/p' "$config" | head -n1)
+fi
+if [[ -z $repo ]] && origin=$(git -C "$src" remote get-url origin 2>/dev/null); then
+    if [[ $origin =~ github\.com[:/]([A-Za-z0-9-]+/[A-Za-z0-9._-]+)$ ]]; then
+        repo=${BASH_REMATCH[1]%.git}
+    fi
+fi
+[[ -n $repo ]] || repo=$default_repo
+[[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ && $repo != */. && $repo != */.. ]] ||
+    die "invalid repository: $repo"
+
+umask 077
+mkdir -p -- "$data/bin" "${config%/*}"
+install -m 0755 -- "$src/scripts/update-release" "$data/bin/update-release"
+install -m 0755 -- "$src/scripts/launch" "$data/bin/launch"
+printf '# Written by Zevi scripts/install.\nrepo = %s\n' "$repo" >"$config.tmp"
+mv -f -- "$config.tmp" "$config"
+log "release repository: $repo ($config)"
+
+if $update; then
+    "$data/bin/update-release" || die "no verified release could be installed (see above)"
+fi
+app=$(readlink -e -- "$data/current") || die "no active release in $data/current; run without --no-update"
+
+# Desktop entry and icon come from the bundle itself (branding renames them).
+desktops=("$app"/share/applications/*.desktop)
+[[ ${#desktops[@]} == 1 && -f ${desktops[0]} ]] || die "expected one desktop entry in the bundle"
+bundle_desktop=${desktops[0]}
+icon=$(sed -n 's/^Icon=//p' "$bundle_desktop" | head -n1)
+[[ $icon =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected Icon= in the bundle desktop entry"
+icon_path=$data/current/share/icons/hicolor/512x512/apps/$icon.png
+[[ -s $app/share/icons/hicolor/512x512/apps/$icon.png ]] || die "the bundle has no 512x512 icon $icon.png"
+name=${bundle_desktop##*/}
+target=$applications/$name
+if [[ -e $target ]] && ! grep -qx -- "$managed_key=true" "$target"; then
+    # Never replace another application's entry (e.g. stock Zed's dev.zed.Zed).
+    target=$applications/zevi-$name
+    [[ ! -e $target ]] || grep -qx -- "$managed_key=true" "$target" ||
+        die "refusing to overwrite $target"
+fi
+mkdir -p -- "$applications"
+launcher=$data/bin/launch
+awk -v launcher="$launcher" -v icon="$icon_path" -v key="$managed_key" '
+    /^Exec=/ { n = split(substr($0, 6), words, " "); line = "Exec=" launcher
+               for (i = 2; i <= n; i++) line = line " " words[i]
+               print line; next }
+    /^TryExec=/ { print "TryExec=" launcher; next }
+    /^Icon=/ { print "Icon=" icon; next }
+    { print }
+    /^\[Desktop Entry\]$/ { print key "=true" }
+' "$bundle_desktop" >"$target.tmp"
+chmod 0644 -- "$target.tmp"
+mv -f -- "$target.tmp" "$target"
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$applications" 2>/dev/null || true
+log "desktop entry: $target"
+
+# A command on PATH named after the bundle CLI, unless that would shadow
+# another program (e.g. stock `zed` before the branding patch).
+clis=("$app"/bin/*)
+cli_name=${clis[0]##*/}
+link=$local_bin/$cli_name
+if [[ ${#clis[@]} == 1 && $cli_name != zed ]]; then
+    mkdir -p -- "$local_bin"
+    if [[ ! -e $link && ! -L $link ]] || [[ -L $link && $(readlink -- "$link") == "$launcher" ]]; then
+        ln -sfn -- "$launcher" "$link"
+        log "command: $link"
+    else
+        log "not creating $link: it already exists"
+    fi
+else
+    log "no command link for CLI '$cli_name'; use $launcher"
+fi
+
+# Units are generated with the actual installation path. A user manager
+# cannot order after the system's network-online.target, so none is used;
+# a failed run (e.g. offline) keeps the active release, and Persistent=true
+# catches up after missed days.
+for path in "$data" "$local_bin"; do
+    [[ $path != *[\"\\%$'\n']* ]] || die "unsupported character in path for systemd: $path"
+done
+mkdir -p -- "$units"
+printf '%s\n' \
+    '[Unit]' \
+    'Description=Download, verify and activate the latest Zevi release' \
+    '' \
+    '[Service]' \
+    'Type=oneshot' \
+    "ExecStart=\"$data/bin/update-release\"" \
+    "Environment=\"PATH=$local_bin:/usr/local/bin:/usr/bin:/bin\"" \
+    'Nice=10' \
+    'IOSchedulingClass=idle' \
+    'TimeoutStartSec=45min' \
+    'UMask=0077' >"$units/zevi-update.service.tmp"
+printf '%s\n' \
+    '[Unit]' \
+    'Description=Check for a new Zevi release once a day' \
+    '' \
+    '[Timer]' \
+    'OnCalendar=daily' \
+    'Persistent=true' \
+    'RandomizedDelaySec=30min' \
+    '' \
+    '[Install]' \
+    'WantedBy=timers.target' >"$units/zevi-update.timer.tmp"
+for unit in zevi-update.service zevi-update.timer; do
+    chmod 0644 -- "$units/$unit.tmp"
+    mv -f -- "$units/$unit.tmp" "$units/$unit"
+done
+if have_user_systemd; then
+    systemctl --user daemon-reload
+    if $enable_timer; then
+        systemctl --user enable --now zevi-update.timer
+        log "enabled zevi-update.timer"
+    else
+        log "installed zevi-update.timer (not enabled; use --enable-timer)"
+    fi
+elif $enable_timer; then
+    die "no user systemd instance: cannot enable zevi-update.timer"
+fi
+log "Zevi installed: $(readlink -- "$data/current")"

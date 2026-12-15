@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Install the latest verified Zevi release for the current user.
+
+Default mode downloads the latest GitHub release of the configured Zevi
+repository, checks SHA256SUMS and the GitHub build provenance attestation
+(`gh attestation verify`), runs the bundle's own binaries as a smoke check and
+atomically switches the `current` symlink. Previous releases are kept.
+
+`--build-local` is the fallback: build the patch series from source with
+scripts/apply-patches and scripts/build-release (needs a Zevi checkout).
+"""
+
+import argparse
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+# Installed releases live apart from the editor's own ~/.local/share/zevi
+# and ~/.config/zevi, which this updater never touches.
+INSTALL_DIR = "zevi-releases"
+DEFAULT_REPO = "vlakir/zevi"
+ARCHIVE = "zevi-linux-x86_64.tar.gz"
+SUMS = "SHA256SUMS"
+MARKER = "zevi-release.marker"
+SIGNER_WORKFLOW = ".github/workflows/update.yml"
+SOURCE_REF = "refs/heads/main"
+ZED_LATEST_URL = "https://api.github.com/repos/zed-industries/zed/releases/latest"
+NUMBER = r"(?:0|[1-9][0-9]{0,8})"
+ZED_TAG = re.compile(rf"v({NUMBER}\.{NUMBER}\.{NUMBER})")
+RELEASE_TAG = re.compile(rf"v({NUMBER}\.{NUMBER}\.{NUMBER})-zevi\.[1-9][0-9]{{0,8}}")
+REPO = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+SUMS_LINE = re.compile(r"([0-9a-f]{64}) [ *](\S+)")
+
+
+class UpdateError(Exception):
+    pass
+
+
+def zed_tag(value):
+    if not isinstance(value, str) or not ZED_TAG.fullmatch(value):
+        raise UpdateError("expected a stable Zed tag (vMAJOR.MINOR.PATCH)")
+    return value
+
+
+def release_tag(value):
+    if not isinstance(value, str) or not RELEASE_TAG.fullmatch(value):
+        raise UpdateError("expected a Zevi release tag (vMAJOR.MINOR.PATCH-zevi.N)")
+    return value
+
+
+def repository(value):
+    if not isinstance(value, str) or not REPO.fullmatch(value) or value.endswith((".", "/")):
+        raise UpdateError(f"invalid GitHub repository (expected OWNER/NAME): {value!r}")
+    return value
+
+
+def owned(info, kind, path):
+    if (
+        not kind(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o022
+    ):
+        raise UpdateError(f"unsafe path (expected user-owned, not writable by others): {path}")
+
+
+def directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    owned(path.lstat(), stat.S_ISDIR, path)
+    return path
+
+
+def xdg_base(variable, default):
+    base = Path(os.environ.get(variable) or Path.home() / default)
+    if not base.is_absolute() or ".." in base.parts:
+        raise UpdateError(f"{variable} must be an absolute path without '..'")
+    return base
+
+
+def data_directory():
+    base = xdg_base("XDG_DATA_HOME", ".local/share").resolve()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    owned(base.lstat(), stat.S_ISDIR, base)
+    return directory(base / INSTALL_DIR)
+
+
+def config_file():
+    return xdg_base("XDG_CONFIG_HOME", ".config") / INSTALL_DIR / "update.conf"
+
+
+def configured_repository(path):
+    """Read `repo = OWNER/NAME` from the file written by scripts/install."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "repo":
+            return repository(value.strip())
+    return None
+
+
+def current_target(current):
+    try:
+        return os.readlink(current)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if current.exists() and not current.is_symlink():
+            raise UpdateError(f"refusing to replace a non-symlink: {current}") from None
+        raise
+
+
+def marker_matches(path, expected):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            owned(info, stat.S_ISREG, path)
+            return info.st_size == len(expected) and stream.read(len(expected) + 1) == expected
+    except (OSError, UpdateError):
+        return False
+
+
+def bundle_binaries(app):
+    """Return (cli, editor) as named by the bundle itself (branding renames them)."""
+    clis = sorted((app / "bin").iterdir())
+    editors = sorted(p for p in (app / "libexec").iterdir() if p.name.endswith("-editor"))
+    if len(clis) != 1 or len(editors) != 1:
+        raise UpdateError(f"expected one CLI in bin/ and one *-editor in libexec/ of {app}")
+    return clis[0], editors[0]
+
+
+KEEP_OLD_RELEASES = 3
+
+
+def version_key(tag):
+    """(major, minor, patch, N) of a Zevi release or (major, minor, patch, 0) of a Zed tag."""
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-zevi\.(\d+))?", tag)
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def active_tag(current, target):
+    """Tag recorded in the marker of the active release, if any."""
+    if target is None:
+        return None
+    marker = (current.parent / target).parent / MARKER
+    try:
+        words = marker.read_text(encoding="ascii").split()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(words) == 3 and words[0] == "release":
+        return words[2]
+    if len(words) == 3 and words[0] == "local":
+        return words[1]
+    return None
+
+
+def check_not_downgrade(current, target, tag):
+    active = active_tag(current, target)
+    old, new = version_key(active) if active else None, version_key(tag)
+    if old is None or new is None:
+        return
+    if active.count("-zevi.") == 0 or tag.count("-zevi.") == 0:
+        old, new = old[:3], new[:3]  # local builds have no release number
+    if new < old:
+        raise UpdateError(
+            f"refusing to downgrade from {active} to {tag}; pass --tag {tag} or --allow-downgrade"
+        )
+
+
+def running_executables():
+    """Executables of running processes (those we may inspect)."""
+    found = set()
+    proc = Path(os.environ.get("ZEVI_PROC_ROOT", "/proc"))
+    for entry in proc.glob("[0-9]*/exe"):
+        try:
+            found.add(os.readlink(entry))
+        except OSError:
+            continue
+    return found
+
+
+def prune_releases(releases, keep):
+    """Delete old releases, keeping `keep` (active, previous) and the newest few others.
+
+    Never fails the update: problems are reported as warnings, and a release
+    from which a process is still running is skipped.
+    """
+    try:
+        keep = {path.resolve() for path in keep if path is not None}
+        others = sorted(
+            (path for path in releases.iterdir()
+             if not path.name.startswith(".") and path.is_dir() and not path.is_symlink()
+             and path.resolve() not in keep),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        executables = running_executables()
+    except OSError as error:
+        print(f"update-release: warning: not pruning old releases: {error}", file=sys.stderr)
+        return
+    keep_old = int(os.environ.get("ZEVI_KEEP_OLD_RELEASES", KEEP_OLD_RELEASES))
+    for path in others[keep_old:]:
+        prefix = str(path.resolve()) + os.sep
+        if any(exe.startswith(prefix) for exe in executables):
+            print(f"update-release: warning: keeping {path.name}: a process is running from it",
+                  file=sys.stderr)
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            print(f"update-release: warning: could not remove {path.name}: {error}", file=sys.stderr)
+            continue
+        print(f"Removed old release {path.name}")
+
+
+def already_active(current, target, label, marker):
+    if target is None:
+        return False
+    path = current.parent / target
+    release = path.parent
+    try:
+        return (
+            path.name == "app"
+            and release.parent == current.parent / "releases"
+            and re.fullmatch(re.escape(label) + r"-[a-zA-Z0-9_-]+", release.name) is not None
+            and not release.is_symlink()
+            and not path.is_symlink()
+            and path.is_dir()
+            and all(
+                binary.is_file() and os.access(binary, os.X_OK)
+                for binary in bundle_binaries(path)
+            )
+            and marker_matches(release / MARKER, marker)
+        )
+    except (OSError, UpdateError):
+        return False
+
+
+def probe(binary, argument):
+    return subprocess.run(
+        [binary, argument],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+    ).stdout
+
+
+def verify_app(app, version):
+    for directory_path in (app.parent, app, app / "bin", app / "libexec"):
+        owned(directory_path.lstat(), stat.S_ISDIR, directory_path)
+    launcher, editor = bundle_binaries(app)
+    for binary in (launcher, editor):
+        owned(binary.lstat(), stat.S_ISREG, binary)
+        if not os.access(binary, os.X_OK):
+            raise UpdateError(f"not executable: {binary}")
+    # "Zed 1.32.0 <commit> – <editor>" upstream; the product name may be rebranded.
+    if not re.match(
+        r"[A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)* " + re.escape(version) + r"(?=\s|$)",
+        probe(launcher, "--version"),
+    ):
+        raise UpdateError(f"bin/{launcher.name} --version did not report version {version}")
+    # The Linux editor explicitly disables --version. Clap serves --help
+    # before UI initialization, exercising the executable and dynamic loader.
+    if not re.search(r"^Usage: [A-Za-z][\w.-]*(?=\s|$)", probe(editor, "--help"), re.MULTILINE):
+        raise UpdateError(f"libexec/{editor.name} --help did not print a usage line")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# --- GitHub release mode -------------------------------------------------
+
+
+def gh(*args, timeout=120, capture=True):
+    environment = {
+        **os.environ,
+        "GH_PROMPT_DISABLED": "1",
+        "GH_NO_UPDATE_NOTIFIER": "1",
+        "NO_COLOR": "1",
+    }
+    try:
+        result = subprocess.run(
+            ["gh", *args],
+            env=environment,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise UpdateError(
+            "the GitHub CLI (gh) is required to verify release attestations; "
+            "install it and run `gh auth login` (refusing to install unverified builds)"
+        ) from None
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()[-1:] or ["no details"]
+        raise UpdateError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {detail[0]}")
+    return result.stdout
+
+
+def require_gh():
+    if shutil.which("gh") is None:
+        gh("--version")  # raises the explanatory error
+    try:
+        gh("auth", "status", "--hostname", "github.com", capture=False, timeout=30)
+    except UpdateError:
+        raise UpdateError(
+            "gh is not authenticated to github.com; run `gh auth login` "
+            "(attestation verification needs the GitHub API; refusing to install unverified builds)"
+        ) from None
+
+
+def release_info(repo, tag):
+    args = ["release", "view"]
+    if tag is not None:
+        args.append(tag)
+    args += ["--repo", repo, "--json", "tagName,isDraft,isPrerelease,assets"]
+    release = json.loads(gh(*args))
+    if (
+        not isinstance(release, dict)
+        or release.get("isDraft") is not False
+        or release.get("isPrerelease") is not False
+    ):
+        raise UpdateError(f"{repo} has no published stable release{f' {tag}' if tag else ''}")
+    name = release_tag(release.get("tagName"))
+    if tag is not None and name != tag:
+        raise UpdateError(f"GitHub returned release {name!r} instead of {tag!r}")
+    assets = {asset.get("name") for asset in release.get("assets") or [] if isinstance(asset, dict)}
+    missing = {ARCHIVE, SUMS} - assets
+    if missing:
+        raise UpdateError(f"release {name} lacks assets: {', '.join(sorted(missing))}")
+    return name
+
+
+def check_sums(download):
+    expected = None
+    for line in (download / SUMS).read_text(encoding="ascii").splitlines():
+        match = SUMS_LINE.fullmatch(line.strip())
+        if match and match.group(2) == ARCHIVE:
+            if expected is not None:
+                raise UpdateError(f"{SUMS} lists {ARCHIVE} twice")
+            expected = match.group(1)
+    if expected is None:
+        raise UpdateError(f"{SUMS} has no entry for {ARCHIVE}")
+    actual = sha256_file(download / ARCHIVE)
+    if not hmac.compare_digest(actual, expected):
+        raise UpdateError(f"{ARCHIVE} does not match {SUMS} (got {actual})")
+    return actual
+
+
+def verify_attestation(repo, archive):
+    try:
+        gh(
+            "attestation", "verify", str(archive),
+            "--repo", repo,
+            "--signer-workflow", f"{repo}/{SIGNER_WORKFLOW}",
+            "--source-ref", SOURCE_REF,
+            "--deny-self-hosted-runners",
+            timeout=180,
+        )
+    except UpdateError as error:
+        raise UpdateError(f"build provenance attestation check failed: {error}") from None
+
+
+def extract(archive, stage):
+    unpack = stage / "unpack"
+    unpack.mkdir(mode=0o700)
+    with tarfile.open(archive, "r:gz") as bundle:
+        # The data filter rejects absolute paths, '..', device files and
+        # links leaving the tree, and drops group/other write permissions.
+        bundle.extractall(unpack, filter="data")
+    roots = list(unpack.iterdir())
+    if len(roots) != 1 or not roots[0].is_dir() or roots[0].is_symlink():
+        raise UpdateError(f"{ARCHIVE} must contain exactly one top-level directory")
+    app = stage / "app"
+    roots[0].rename(app)
+    unpack.rmdir()
+    os.chmod(app, 0o755)
+    return app
+
+
+def download_release(stage, repo, tag):
+    download = stage / "download"
+    gh(
+        "release", "download", tag, "--repo", repo,
+        "--pattern", ARCHIVE, "--pattern", SUMS, "--dir", str(download),
+        timeout=1800,
+    )
+    digest = check_sums(download)
+    verify_attestation(repo, download / ARCHIVE)
+    app = extract(download / ARCHIVE, stage)
+    shutil.rmtree(download)
+    print(f"Verified {ARCHIVE} of {tag}: sha256 {digest}, provenance {repo}/{SIGNER_WORKFLOW}")
+    return app
+
+
+# --- local build mode ----------------------------------------------------
+
+
+def latest_zed_tag():
+    result = subprocess.run(
+        [
+            "curl", "--disable", "--fail", "--silent", "--show-error",
+            "--proto", "=https", "--noproxy", "*", "--connect-timeout", "5",
+            "--max-time", "15", "--max-filesize", "1048576",
+            "--header", "Accept: application/vnd.github+json", ZED_LATEST_URL,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        timeout=20,
+    )
+    release = json.loads(result.stdout)
+    if (
+        not isinstance(release, dict)
+        or release.get("prerelease") is not False
+        or release.get("draft") is not False
+    ):
+        raise UpdateError("GitHub did not return a published stable Zed release")
+    return zed_tag(release.get("tag_name"))
+
+
+def file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def file_state(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise UpdateError(f"expected a nonempty regular file: {path}")
+        stamp = file_stamp(info)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+        if stamp != file_stamp(os.fstat(fd)) or stamp != file_stamp(path.lstat()):
+            raise UpdateError(f"file changed while hashing: {path}")
+    return digest.hexdigest(), stamp
+
+
+def series_state(patches):
+    """Digest and metadata of the series file and every patch it lists."""
+    series = patches / "series"
+    names = ["series"]
+    for line in series.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            if "/" in line or not line.endswith(".patch"):
+                raise UpdateError(f"invalid patch name in series: {line!r}")
+            names.append(line)
+    states = [(name, *file_state(patches / name)) for name in names]
+    combined = hashlib.sha256()
+    for name, digest, _ in states:
+        combined.update(f"{digest} {name}\n".encode())
+    return combined.hexdigest(), states
+
+
+def build_local(stage, tag, lock, patches):
+    builder = Path(__file__).resolve().with_name("build-release")
+    if not builder.is_file():
+        raise UpdateError("--build-local must run from a Zevi checkout (scripts/build-release not found)")
+    before = series_state(patches)
+    app = stage / "app"
+    subprocess.run([builder, tag, app], check=True, pass_fds=(lock,))
+    return app, before
+
+
+# --- shared activation -------------------------------------------------------
+
+
+def update(data, args):
+    lock_path = data / "update.lock"
+    lock = os.open(
+        lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+    )
+    with os.fdopen(lock, "rb"):
+        lock_info = os.fstat(lock)
+        owned(lock_info, stat.S_ISREG, lock_path)
+        if lock_info.st_nlink != 1:
+            raise UpdateError(f"refusing to use a hard-linked lock: {lock_path}")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise UpdateError("another update is already running") from None
+
+        releases = directory(data / "releases")
+        current = data / "current"
+        previous = current_target(current)
+        patches = Path(__file__).resolve().parent.parent / "patches"
+
+        if args.build_local:
+            tag = zed_tag(args.tag) if args.tag else latest_zed_tag()
+            version = ZED_TAG.fullmatch(tag).group(1)
+            label = f"local-{tag}"
+            revision = series_state(patches)[0]
+            marker = f"local {tag} {revision}\n".encode("ascii")
+        else:
+            repo = repository(args.repo) if args.repo else configured_repository(config_file())
+            repo = repo or DEFAULT_REPO
+            require_gh()
+            tag = release_info(repo, release_tag(args.tag) if args.tag else None)
+            version = RELEASE_TAG.fullmatch(tag).group(1)
+            label = tag
+            marker = f"release {repo} {tag}\n".encode("ascii")
+
+        if not (args.tag or args.allow_downgrade):
+            check_not_downgrade(current, previous, tag)
+        if already_active(current, previous, label, marker):
+            print(f"Zevi {tag} is already active")
+            return
+
+        # Keep successfully published directories, including previous releases.
+        stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=releases))
+        try:
+            if args.build_local:
+                app, before = build_local(stage, tag, lock, patches)
+                verify_app(app, version)
+                # The builder snapshots the series itself. Compare content and
+                # metadata so an edit followed by a revert is also rejected.
+                if series_state(patches) != before:
+                    raise UpdateError("patch series changed during the build; not activating the release")
+            else:
+                app = download_release(stage, repo, tag)
+                verify_app(app, version)
+            with (stage / MARKER).open("xb") as stream:
+                stream.write(marker)
+            # Re-check in case a manual activation happened meanwhile.
+            if current_target(current) != previous:
+                raise UpdateError("current changed during the update; not replacing it")
+
+            # Derive a unique, tag-labelled release from the reserved staging name.
+            release = releases / stage.name.replace(".stage-", f"{label}-", 1)
+            if os.path.lexists(release):
+                raise UpdateError(f"release path already exists: {release}")
+            stage.rename(release)
+            with tempfile.TemporaryDirectory(prefix=".activate-", dir=data) as tmp:
+                link = Path(tmp) / "current"
+                link.symlink_to((release / "app").relative_to(data))
+                os.replace(link, current)
+        finally:
+            # After rename the release may already be active: never delete it.
+            if stage.exists():
+                shutil.rmtree(stage)
+
+        print(f"Activated Zevi {tag}: {current} -> {release / 'app'}")
+        if previous is not None:
+            print(f"Previous target preserved: {previous!r}")
+        previous_release = (data / previous).parent if previous is not None else None
+        prune_releases(releases, [release, previous_release])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", help=f"GitHub repository OWNER/NAME (default: update.conf, else {DEFAULT_REPO})")
+    parser.add_argument(
+        "--tag",
+        help="Zevi release tag (vX.Y.Z-zevi.N); with --build-local a Zed tag (vX.Y.Z)",
+    )
+    parser.add_argument(
+        "--allow-downgrade", action="store_true",
+        help="install the latest release even if it is older than the active one",
+    )
+    parser.add_argument(
+        "--build-local", action="store_true",
+        help="build from source with apply-patches and build-release instead of downloading",
+    )
+    args = parser.parse_args()
+    try:
+        if args.build_local and args.repo:
+            raise UpdateError("--repo has no effect with --build-local")
+        if os.geteuid() == 0 or os.getuid() != os.geteuid():
+            raise UpdateError("run as an ordinary user without sudo")
+        os.umask(0o077)
+        update(data_directory(), args)
+    except (UpdateError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        print(f"update-release: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

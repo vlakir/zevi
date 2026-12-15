@@ -1,0 +1,21 @@
+#!/bin/sh
+# Start the active Zevi release (scripts/install points the desktop entry
+# here). Arguments are passed to the bundle's CLI. Zevi keeps its settings
+# and data in ~/.config/zevi and ~/.local/share/zevi, apart from stock Zed.
+set -eu
+
+data="${XDG_DATA_HOME:-$HOME/.local/share}/zevi-releases"
+app=$(readlink -e "$data/current") || {
+    printf '%s\n' 'No verified Zevi release is installed yet; run update-release.' >&2
+    exit 1
+}
+cli=
+for candidate in "$app"/bin/*; do
+    [ -z "$cli" ] || { printf 'zevi: more than one CLI in %s/bin\n' "$app" >&2; exit 1; }
+    cli=$candidate
+done
+[ -n "$cli" ] && [ -x "$cli" ] || { printf 'zevi: no CLI in %s/bin\n' "$app" >&2; exit 1; }
+
+export ZED_UPDATE_EXPLANATION='Updates are managed by zevi-update.timer (update-release).'
+export PATH="$HOME/.local/bin:$PATH"
+exec "$cli" "$@"

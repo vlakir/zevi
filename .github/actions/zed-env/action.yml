@@ -1,0 +1,92 @@
+name: Zed build environment
+description: >-
+  Overlay ported patches, restore the Rust caches and install the build
+  dependencies of a Zed tag in the ubuntu:20.04 build container.
+  Only trusted builds (no port artifact) restore the Cargo registry cache;
+  the calling job saves it. Executables (rustup, toolchains, cargo/bin) are
+  never taken from a cache: the pinned rustup and the toolchain are
+  installed on every run.
+inputs:
+  zed-tag:
+    description: Upstream Zed tag (vX.Y.Z)
+    required: true
+  patches-artifact:
+    description: Artifact with a ported patches/ directory to use instead of the checked-out one
+    required: false
+    default: ''
+outputs:
+  revision:
+    description: Zevi revision identifier of the sources being built
+    value: ${{ steps.revision.outputs.revision }}
+  registry-cache-key:
+    description: Key under which a trusted job may save the Cargo registry
+    value: ${{ steps.keys.outputs.registry }}
+  registry-cache-hit:
+    description: "'true' if the exact registry cache key was restored"
+    value: ${{ steps.registry-cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Download ported patches
+      if: inputs.patches-artifact != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.patches-artifact }}
+        path: ${{ runner.temp }}/ported-patches
+
+    - name: Use ported patches
+      if: inputs.patches-artifact != ''
+      shell: bash
+      env:
+        PORTED: ${{ runner.temp }}/ported-patches
+      run: |
+        set -euo pipefail
+        # Only the series and *.patch files are taken from the artifact.
+        rm -f patches/*.patch
+        cp -- "$PORTED"/series patches/series
+        cp -- "$PORTED"/*.patch patches/
+        ls -l patches
+
+    - name: Revision
+      id: revision
+      shell: bash
+      env:
+        ZED_TAG: ${{ inputs.zed-tag }}
+      run: echo "revision=$(scripts/revision-id "$ZED_TAG")" >> "$GITHUB_OUTPUT"
+
+    - name: Cache keys
+      id: keys
+      shell: bash
+      env:
+        ZED_TAG: ${{ inputs.zed-tag }}
+        JOB: ${{ github.job }}
+        LOCK: ${{ hashFiles('patches/*.patch') }}
+      run: echo "registry=zevi-main-registry-v3-$ZED_TAG-$JOB-$LOCK" >> "$GITHUB_OUTPUT"
+
+    # Port builds run agent-written code: no cache at all for them.
+    - name: Restore the Cargo registry (trusted builds only)
+      id: registry-cache
+      if: inputs.patches-artifact == ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          /mnt/zevi/cargo/registry/index
+          /mnt/zevi/cargo/registry/cache
+          /mnt/zevi/cargo/git/db
+        key: ${{ steps.keys.outputs.registry }}
+        restore-keys: |
+          zevi-main-registry-v3-${{ inputs.zed-tag }}-${{ github.job }}-
+          zevi-main-registry-v3-${{ inputs.zed-tag }}-
+          zevi-main-registry-v3-
+
+    - name: Install build dependencies (pinned rustup, upstream script/linux)
+      shell: bash
+      env:
+        ZED_TAG: ${{ inputs.zed-tag }}
+      run: |
+        set -euo pipefail
+        # A pinned, checksum-verified rustup; script/linux then keeps it.
+        scripts/install-rustup
+        export PATH="$CARGO_HOME/bin:$PATH"
+        scripts/ci-setup-linux "$ZED_TAG"
+        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"

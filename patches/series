@@ -1,0 +1,4 @@
+# Applied in order on top of the stable Zed tag, then branding/resources/*.png
+# are copied into crates/zed/resources/.
+0001-Rebrand-the-Linux-build-as-Zevi.patch
+0002-Add-PyCharm-style-run-configurations.patch

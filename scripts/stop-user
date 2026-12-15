@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Kill every process of an unprivileged account (kill -KILL -1 as that
+# account, repeated until none is left, bounded). Run as root or via sudo.
+set -euo pipefail
+
+die() { printf 'stop-user: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 && $1 =~ ^[a-z_][a-z0-9_-]*$ ]] || die "usage: ${0##*/} USER"
+user=$1
+[[ $(id -u) == 0 ]] || die "must run as root"
+id -u "$user" >/dev/null 2>&1 || exit 0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -u "$user" >/dev/null || exit 0
+    runuser -u "$user" -- kill -KILL -1 2>/dev/null || true
+done
+pgrep -u "$user" >/dev/null && die "processes of $user survive kill -KILL -1"
+exit 0

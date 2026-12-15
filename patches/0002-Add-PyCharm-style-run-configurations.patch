@@ -1,0 +1,4777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zevi <zevi@localhost>
+Date: Tue, 15 Dec 2026 11:54:44 +0000
+Subject: [PATCH 2/2] Add PyCharm-style run configurations
+
+---
+ Cargo.lock                                    |    1 +
+ crates/project/src/project.rs                 |    1 +
+ crates/project/src/run_profile.rs             |  803 ++++++++++++
+ crates/project/src/run_profile_python.sh      |  417 ++++++
+ crates/project/src/task_inventory.rs          |   32 +
+ crates/project/src/task_store.rs              |    6 +-
+ crates/project_panel/src/project_panel.rs     |   33 +-
+ .../project_panel/src/project_panel_tests.rs  |   79 +-
+ crates/tasks_ui/Cargo.toml                    |    4 +-
+ .../tasks_ui/src/run_configuration_editor.rs  | 1115 +++++++++++++++++
+ .../src/run_configuration_settings.rs         |  737 +++++++++++
+ .../tasks_ui/src/run_configurations_dialog.rs |  153 +++
+ crates/tasks_ui/src/run_file.rs               |  600 +++++++++
+ crates/tasks_ui/src/tasks_ui.rs               |  127 +-
+ crates/title_bar/src/run_configurations.rs    |  331 +++++
+ crates/title_bar/src/title_bar.rs             |   21 +-
+ crates/workspace/src/workspace.rs             |    4 +
+ crates/zed_actions/src/lib.rs                 |   22 +
+ 18 files changed, 4475 insertions(+), 11 deletions(-)
+ create mode 100644 crates/project/src/run_profile.rs
+ create mode 100644 crates/project/src/run_profile_python.sh
+ create mode 100644 crates/tasks_ui/src/run_configuration_editor.rs
+ create mode 100644 crates/tasks_ui/src/run_configuration_settings.rs
+ create mode 100644 crates/tasks_ui/src/run_configurations_dialog.rs
+ create mode 100644 crates/tasks_ui/src/run_file.rs
+ create mode 100644 crates/title_bar/src/run_configurations.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4f00b8e..55734a4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -18186,6 +18186,7 @@ dependencies = [
+  "collections",
+  "editor",
+  "file_icons",
++ "futures 0.3.34",
+  "fuzzy",
+  "gpui",
+  "itertools 0.14.0",
+diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
+index ecf1412..2706cf8 100644
+--- a/crates/project/src/project.rs
++++ b/crates/project/src/project.rs
+@@ -14,6 +14,7 @@ pub mod manifest_tree;
+ pub mod prettier_store;
+ pub mod project_search;
+ pub mod project_settings;
++pub mod run_profile;
+ pub mod search;
+ pub mod task_inventory;
+ pub mod task_store;
+diff --git a/crates/project/src/run_profile.rs b/crates/project/src/run_profile.rs
+new file mode 100644
+index 0000000..226e958
+--- /dev/null
++++ b/crates/project/src/run_profile.rs
+@@ -0,0 +1,803 @@
++use std::path::{Component, Path, PathBuf};
++
++use task::{Shell, TaskTemplate, VariableName};
++
++const SETUP: &str = r#"set -eu
++worktree_root=${RUN_FILE_ROOT%/}
++run_file="$worktree_root/$RUN_FILE_RELATIVE"
++
++has() {
++    command -v "$1" >/dev/null 2>&1
++}
++
++missing() {
++    printf 'Run File: %s\n' "$1" >&2
++    exit 127
++}
++
++find_project() {
++    project_dir=${run_file%/*}
++    while :; do
++        for marker do
++            if [ -f "$project_dir/$marker" ]; then
++                project_dir=${project_dir:-/}
++                return 0
++            fi
++        done
++        [ "$project_dir" != "$worktree_root" ] || return 1
++        project_dir=${project_dir%/*}
++    done
++}
++"#;
++
++const PYTHON: &str = include_str!("run_profile_python.sh");
++
++const LEAN: &str = r#"if find_project lakefile.toml lakefile.lean && has lake; then
++    cd "$project_dir"
++    lake setup-file "$run_file" >/dev/null
++    exec lake env lean --run "$run_file" "$@"
++fi
++exec lean --run "$run_file" "$@""#;
++
++const NODE_PROJECT: &str = r#"if find_project package.json; then
++    cd "$project_dir"
++fi
++node_version=
++if find_project .nvmrc .node-version; then
++    if [ -f "$project_dir/.nvmrc" ]; then
++        node_pin="$project_dir/.nvmrc"
++    else
++        node_pin="$project_dir/.node-version"
++    fi
++    node_version=$(awk 'NF && $1 !~ /^#/ { print $1; exit }' "$node_pin")
++fi
++
++run_node_tool() {
++    if [ -n "$node_version" ]; then
++        if has fnm; then
++            exec fnm exec --using "$node_version" "$@"
++        fi
++        nvm_script="${NVM_DIR:-$HOME/.nvm}/nvm.sh"
++        if [ -s "$nvm_script" ]; then
++            set +u
++            . "$nvm_script" --no-use
++            nvm use --silent "$node_version" >/dev/null ||
++                missing "Node.js $node_version is not installed for nvm."
++            set -u
++        else
++            installed_version=$(node --version 2>/dev/null || true)
++            case "${installed_version#v}" in
++                "${node_version#v}"|"${node_version#v}".*) ;;
++                *) missing "The project requires Node.js $node_version; select it or install nvm/fnm." ;;
++            esac
++        fi
++    fi
++    exec "$@"
++}
++"#;
++
++const JAVASCRIPT: &str = r#"if [ -f .pnp.cjs ] && has yarn; then
++    run_node_tool yarn node "$run_file" "$@"
++elif has node || [ -n "$node_version" ]; then
++    run_node_tool node "$run_file" "$@"
++elif has bun; then
++    exec bun run "$run_file" "$@"
++else
++    missing 'JavaScript runtime not found; install Node.js or Bun.'
++fi"#;
++
++const TYPESCRIPT_JSX: &str = r#"directory=${run_file%/*}
++while :; do
++    tsx="$directory/node_modules/.bin/tsx"
++    if [ -f "$tsx" ] && [ -x "$tsx" ]; then
++        run_node_tool "$tsx" "$run_file" "$@"
++    fi
++    [ "$directory" != "$worktree_root" ] || break
++    directory=${directory%/*}
++done
++if [ -f .pnp.cjs ] && has yarn; then
++    run_node_tool yarn exec tsx "$run_file" "$@"
++elif has tsx; then
++    run_node_tool tsx "$run_file" "$@"
++elif [ -z "$node_version" ] && has bun; then
++    exec bun run "$run_file" "$@"
++else
++    missing 'TypeScript/JSX runtime not found; install tsx in the project or install Bun.'
++fi"#;
++
++const GO: &str = r#"cd "${run_file%/*}/"
++if find_project go.mod; then
++    exec go run . "$@"
++fi
++exec go run "$run_file" "$@""#;
++
++const RUBY: &str = r#"if find_project Gemfile; then
++    cd "$project_dir"
++    has bundle || missing 'Bundler is required by this Gemfile.'
++    exec bundle exec ruby "$run_file" "$@"
++fi
++exec ruby "$run_file" "$@""#;
++
++const JULIA: &str = r#"if find_project Project.toml JuliaProject.toml; then
++    cd "$project_dir"
++    exec julia --project="$project_dir" "$run_file" "$@"
++fi
++exec julia "$run_file" "$@""#;
++
++const ELIXIR: &str = r#"if find_project mix.exs; then
++    cd "$project_dir"
++    exec mix run "$run_file" "$@"
++fi
++exec elixir "$run_file" "$@""#;
++
++const ZIG: &str = r#"exec zig run "$run_file" -- "$@""#;
++
++const TEMPORARY_BINARY: &str = r#"temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/zed-run-file.XXXXXXXX")
++trap 'rm -rf -- "$temporary_directory"' EXIT
++trap 'exit 129' HUP
++trap 'exit 130' INT
++trap 'exit 143' TERM
++binary="$temporary_directory/program"
++"#;
++
++const C: &str = r#"if has cc; then
++    compiler=cc
++elif has clang; then
++    compiler=clang
++elif has gcc; then
++    compiler=gcc
++else
++    missing 'C compiler not found; install Clang or GCC.'
++fi
++"$compiler" "$run_file" -o "$binary"
++"$binary" "$@""#;
++
++const CPP: &str = r#"if has c++; then
++    compiler=c++
++elif has clang++; then
++    compiler=clang++
++elif has g++; then
++    compiler=g++
++else
++    missing 'C++ compiler not found; install Clang or GCC.'
++fi
++"$compiler" "$run_file" -o "$binary"
++"$binary" "$@""#;
++
++const CARGO: &str = r#"if find_project Cargo.toml; then
++    manifest="${project_dir%/}/Cargo.toml"
++    relative_file=${run_file#"${project_dir%/}"/}
++    cd "$project_dir"
++    case "$relative_file" in
++        src/main.rs)
++            exec cargo run --manifest-path "$manifest" -- "$@"
++            ;;
++        src/bin/*/main.rs)
++            target=${relative_file#src/bin/}
++            target=${target%/main.rs}
++            ;;
++        src/bin/*.rs)
++            target=${relative_file#src/bin/}
++            target=${target%.rs}
++            ;;
++        *)
++            target=
++            ;;
++    esac
++    case "$target" in
++        ''|*/*)
++            printf 'Run File: use a Cargo task for nonstandard binary targets or library files.\n' >&2
++            exit 1
++            ;;
++        *)
++            exec cargo run --manifest-path "$manifest" --bin="$target" -- "$@"
++            ;;
++    esac
++fi
++"#;
++
++const RUSTC: &str = r#"rustc --edition=2024 --crate-name zed_run_file "$run_file" -o "$binary"
++"$binary" "$@""#;
++
++enum Runner {
++    Direct(&'static str, &'static [&'static str]),
++    Script(&'static str),
++    Node(&'static str),
++    Compile(&'static str, &'static str),
++}
++
++fn runner(path: &Path) -> Option<Runner> {
++    if path.to_str()?.contains('\0')
++        || !path
++            .components()
++            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
++    {
++        return None;
++    }
++
++    let filename = path.file_name()?.to_str()?;
++    use Runner::{Compile, Direct, Node, Script};
++    Some(match path.extension()?.to_str()? {
++        "py" => Script(PYTHON),
++        "lean" => Script(LEAN),
++        "js" | "cjs" | "mjs" => Node(JAVASCRIPT),
++        "ts" | "cts" | "mts" | "tsx" | "jsx"
++            if ![".d.ts", ".d.cts", ".d.mts"]
++                .iter()
++                .any(|suffix| filename.ends_with(suffix)) =>
++        {
++            Node(TYPESCRIPT_JSX)
++        }
++        "sh" => Direct("sh", &[]),
++        "bash" => Direct("bash", &[]),
++        "zsh" => Direct("zsh", &[]),
++        "ksh" => Direct("ksh", &[]),
++        "fish" => Direct("fish", &[]),
++        "rb" => Script(RUBY),
++        "lua" => Direct("lua", &[]),
++        "pl" => Direct("perl", &[]),
++        "php" => Direct("php", &[]),
++        "r" | "R" => Direct("Rscript", &[]),
++        "jl" => Script(JULIA),
++        "ps1" => Direct("pwsh", &["-NoLogo", "-NoProfile", "-File"]),
++        "go" if !filename.ends_with("_test.go") => Script(GO),
++        "rs" => Compile(CARGO, RUSTC),
++        "c" => Compile("", C),
++        "C" | "cc" | "cpp" | "cxx" | "c++" | "CPP" => Compile("", CPP),
++        "java" => Direct("java", &[]),
++        "swift" => Direct("swift", &[]),
++        "dart" => Direct("dart", &["run"]),
++        "exs" => Script(ELIXIR),
++        "groovy" => Direct("groovy", &[]),
++        "kts" => Direct("kotlinc", &["-script"]),
++        "zig" => Script(ZIG),
++        "hs" | "lhs" => Direct("runghc", &[]),
++        "ml" => Direct("ocaml", &[]),
++        "scala" => Direct("scala", &["run"]),
++        "fsx" => Direct("dotnet", &["fsi"]),
++        "rkt" => Direct("racket", &[]),
++        _ => return None,
++    })
++}
++
++pub fn is_run_profile_file(path: &Path) -> bool {
++    runner(path).is_some()
++}
++
++pub fn run_profile(path: &Path) -> Option<TaskTemplate> {
++    let runner = runner(path)?;
++    let relative_path = path
++        .components()
++        .filter(|component| *component != Component::CurDir)
++        .collect::<PathBuf>();
++    let worktree_root = VariableName::WorktreeRoot.template_value();
++
++    // Task resolution expands $$ once. Keep the literal path in the child's environment,
++    // never in command/args: Zed's terminal joins the latter into shell source without quoting.
++    let relative_path = relative_path.to_str()?.replace('$', "$$");
++    let script = match runner {
++        Runner::Direct(program, flags) => {
++            let flags = flags.join(" ");
++            format!(r#"{SETUP}exec {program} {flags} "$run_file" "$@""#)
++        }
++        Runner::Script(script) => format!("{SETUP}{script}"),
++        Runner::Node(script) => format!("{SETUP}{NODE_PROJECT}{script}"),
++        Runner::Compile(project, compile) => format!("{SETUP}{project}{TEMPORARY_BINARY}{compile}"),
++    };
++
++    // The script belongs to the child shell. Zed must not interpret its
++    // parameter expansions (including ${name:-default}) as task variables.
++    let child_script = script.replace('$', "$$");
++    Some(TaskTemplate {
++        label: format!("Run File: {relative_path}"),
++        command: format!(
++            "/bin/sh -c {} zed-run-file",
++            quote_run_file_arg(&child_script)
++        ),
++        env: [
++            ("RUN_FILE_ROOT".into(), worktree_root.clone()),
++            ("RUN_FILE_RELATIVE".into(), relative_path),
++        ]
++        .into_iter()
++        .collect(),
++        cwd: Some(worktree_root),
++        shell: Shell::Program("/bin/sh".into()),
++        show_summary: true,
++        ..TaskTemplate::default()
++    })
++}
++
++pub fn quote_run_file_arg(value: &str) -> String {
++    format!("'{}'", value.replace('\'', "'\\''"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn detects_supported_files() {
++        for path in [
++            "script.py",
++            "Main.lean",
++            "server.js",
++            "main.mjs",
++            "main.cjs",
++            "main.ts",
++            "main.cts",
++            "main.mts",
++            "main.jsx",
++            "main.tsx",
++            "script.sh",
++            "script.bash",
++            "script.fish",
++            "script.rb",
++            "script.lua",
++            "script.pl",
++            "script.php",
++            "script.R",
++            "script.jl",
++            "script.ps1",
++            "cmd/example/main.go",
++            "src/bin/tool/main.rs",
++            "main.c",
++            "main.cpp",
++            "main.C",
++            "Main.java",
++            "script.swift",
++            "main.dart",
++            "script.exs",
++            "script.groovy",
++            "script.kts",
++        ] {
++            let path = Path::new(path);
++            assert!(is_run_profile_file(path), "{path:?}");
++            assert!(run_profile(path).is_some(), "{path:?}");
++        }
++    }
++
++    #[test]
++    fn rejects_non_runnable_paths() {
++        for path in [
++            "",
++            "Makefile",
++            "README.md",
++            "package.json",
++            "main.html",
++            "header.h",
++            "main.d.ts",
++            "main.d.cts",
++            "main.d.mts",
++            "main_test.go",
++            "../script.py",
++            "/script.py",
++            "nul\0.py",
++        ] {
++            let path = Path::new(path);
++            assert!(!is_run_profile_file(path), "{path:?}");
++            assert!(run_profile(path).is_none(), "{path:?}");
++        }
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn python_shell_defaults_are_not_expanded_by_the_task_template() {
++        use task::TaskContext;
++
++        let template = run_profile(Path::new("nested/script.py")).expect("select Python profile");
++        let context = TaskContext {
++            task_variables: [(VariableName::WorktreeRoot, "/example".into())]
++                .into_iter()
++                .collect(),
++            ..TaskContext::default()
++        };
++        let resolved = template
++            .resolve_task("run-profile", &context)
++            .expect("resolve profile");
++        let command = resolved.resolved.command.expect("command");
++        assert!(command.contains(r#"cd "${worktree_root:-/}""#));
++        assert!(command.contains(r#"directory=${file_directory:-/}"#));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn resolves_and_runs_a_filename_without_shell_expansion() {
++        use smol::process::Command;
++        use std::fs;
++        use task::{ShellBuilder, TaskContext};
++
++        let temporary = tempfile::tempdir().expect("create test directory");
++        let root = temporary.path().join("корень '$ZED_FILE'");
++        let directory = "подпапка '$ZED_UNKNOWN'";
++        let filename = r#"скрипт '";$(touch unexpected)$ZED_FILE$$.sh"#;
++        let path = Path::new(directory).join(filename);
++        fs::create_dir_all(root.join(directory)).expect("create source directory");
++        fs::write(
++            root.join(&path),
++            b"printf '%s\\n' 'ran selected script' \"$0\" \"$@\"\n",
++        )
++        .expect("write script");
++
++        let mut template = run_profile(&path).expect("select shell profile");
++        template.args = vec!["with spaces".into(), "';$(touch unexpected)".into()];
++        let context = TaskContext {
++            task_variables: [
++                (VariableName::WorktreeRoot, root.display().to_string()),
++                (VariableName::File, "/not-the-selected-file.sh".into()),
++            ]
++            .into_iter()
++            .collect(),
++            ..TaskContext::default()
++        };
++        let mut task = template
++            .resolve_task("run-profile", &context)
++            .expect("resolve task")
++            .resolved;
++        assert_eq!(task.full_label, format!("Run File: {}", path.display()));
++        assert_eq!(task.cwd.as_deref(), Some(root.as_path()));
++        assert_eq!(task.env["RUN_FILE_RELATIVE"], path.display().to_string());
++        assert_eq!(task.env["RUN_FILE_ROOT"], root.display().to_string());
++        for argument in &mut task.args {
++            *argument = quote_run_file_arg(argument);
++        }
++
++        let (shell, args) = ShellBuilder::new(&task.shell, false)
++            .non_interactive()
++            .build_no_quote(task.command, &task.args);
++        let output = smol::block_on(
++            Command::new(shell)
++                .args(args)
++                .envs(task.env)
++                .current_dir(&root)
++                .output(),
++        )
++        .expect("execute profile");
++        assert!(output.status.success(), "{output:?}");
++        assert_eq!(
++            String::from_utf8(output.stdout).expect("UTF-8 output"),
++            format!(
++                "ran selected script\n{}\nwith spaces\n';$(touch unexpected)\n",
++                root.join(path).display()
++            )
++        );
++        assert!(!root.join("unexpected").exists());
++    }
++
++    /// Executes the generated Python runner with `/bin/sh` against real fixtures.
++    /// Cases that need a tool missing from PATH print why they were skipped.
++    #[cfg(unix)]
++    mod python_runner {
++        use std::{
++            fs,
++            os::unix::fs::{PermissionsExt as _, symlink},
++            process::Output,
++        };
++
++        use serde_json::Value;
++        use smol::process::Command;
++        use task::{ShellBuilder, TaskContext};
++
++        use super::*;
++
++        const REPORT_SCRIPT: &str = "import json, os, sys\n\
++            print(json.dumps({\"executable\": sys.executable, \"prefix\": sys.prefix, \
++            \"file\": sys.argv[0], \"arguments\": sys.argv[1:], \"cwd\": os.getcwd()}))\n";
++
++        // Tests run with the developer's or CI's environment; these variables
++        // would otherwise select an interpreter instead of the project files.
++        const INHERITED_SELECTORS: &[&str] = &[
++            "RUN_FILE_PYTHON",
++            "VIRTUAL_ENV",
++            "CONDA_PREFIX",
++            "UV_PROJECT_ENVIRONMENT",
++            "UV_ACTIVE",
++            "UV_FROZEN",
++            "UV_NO_PROJECT",
++            "PYENV_VERSION",
++        ];
++
++        struct Report {
++            executable: String,
++            prefix: String,
++            file: String,
++            arguments: Vec<String>,
++            cwd: String,
++        }
++
++        fn tool(name: &str) -> Option<PathBuf> {
++            let output = smol::block_on(
++                Command::new("/bin/sh")
++                    .args(["-c", "command -v \"$1\"", "sh", name])
++                    .output(),
++            )
++            .ok()?;
++            let path = String::from_utf8(output.stdout).ok()?;
++            let path = path.trim();
++            (output.status.success() && path.starts_with('/')).then(|| PathBuf::from(path))
++        }
++
++        fn python3() -> Option<PathBuf> {
++            let python = tool("python3");
++            if python.is_none() {
++                eprintln!("skipping: python3 is not on PATH");
++            }
++            python
++        }
++
++        fn worktree() -> (tempfile::TempDir, PathBuf) {
++            let temporary = tempfile::tempdir().expect("create test directory");
++            let root = temporary
++                .path()
++                .canonicalize()
++                .expect("canonicalize test directory")
++                .join("work tree");
++            fs::create_dir_all(&root).expect("create worktree");
++            (temporary, root)
++        }
++
++        fn write(path: &Path, contents: &str) {
++            if let Some(parent) = path.parent() {
++                fs::create_dir_all(parent).expect("create parent directory");
++            }
++            fs::write(path, contents).expect("write fixture");
++        }
++
++        fn write_executable(path: &Path, contents: &str) {
++            write(path, contents);
++            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
++                .expect("make fixture executable");
++        }
++
++        fn link_interpreter(python: &Path, environment: &Path) -> PathBuf {
++            let interpreter = environment.join("bin").join("python");
++            fs::create_dir_all(environment.join("bin")).expect("create environment");
++            symlink(python, &interpreter).expect("link interpreter");
++            interpreter
++        }
++
++        fn run(
++            root: &Path,
++            file: &str,
++            arguments: &[&str],
++            environment: &[(&str, &str)],
++        ) -> Output {
++            let mut template = run_profile(Path::new(file)).expect("select Python profile");
++            template.args = arguments
++                .iter()
++                .map(|argument| argument.to_string())
++                .collect();
++            // Profiles store literal values with `$` escaped, like the editor does.
++            for (key, value) in environment {
++                template
++                    .env
++                    .insert(key.to_string(), value.replace('$', "$$"));
++            }
++            let context = TaskContext {
++                task_variables: [(VariableName::WorktreeRoot, root.display().to_string())]
++                    .into_iter()
++                    .collect(),
++                ..TaskContext::default()
++            };
++            let mut task = template
++                .resolve_task("run-profile", &context)
++                .expect("resolve profile")
++                .resolved;
++            for argument in &mut task.args {
++                *argument = quote_run_file_arg(argument);
++            }
++            let (shell, args) = ShellBuilder::new(&task.shell, false)
++                .non_interactive()
++                .build_no_quote(task.command, &task.args);
++            let mut command = Command::new(shell);
++            for variable in INHERITED_SELECTORS {
++                command.env_remove(variable);
++            }
++            smol::block_on(command.args(args).envs(task.env).current_dir(root).output())
++                .expect("execute profile")
++        }
++
++        fn report(output: &Output) -> Report {
++            assert!(
++                output.status.success(),
++                "profile failed: {}",
++                String::from_utf8_lossy(&output.stderr)
++            );
++            let stdout = String::from_utf8(output.stdout.clone()).expect("UTF-8 output");
++            let value: Value = serde_json::from_str(stdout.trim()).expect("JSON report");
++            let text = |key: &str| value[key].as_str().expect("string field").to_string();
++            Report {
++                executable: text("executable"),
++                prefix: text("prefix"),
++                file: text("file"),
++                arguments: value["arguments"]
++                    .as_array()
++                    .expect("arguments")
++                    .iter()
++                    .map(|argument| argument.as_str().expect("string argument").to_string())
++                    .collect(),
++                cwd: text("cwd"),
++            }
++        }
++
++        fn assert_fails_with(output: &Output, message: &str) {
++            let stderr = String::from_utf8_lossy(&output.stderr);
++            assert!(
++                !output.status.success() && stderr.contains(message),
++                "expected failure containing {message:?}, got {:?}: {stderr}",
++                output.status
++            );
++        }
++
++        #[test]
++        fn arguments_reach_the_script_literally() {
++            let Some(_) = python3() else { return };
++            let (_temporary, root) = worktree();
++            write(&root.join("src/app/main.py"), REPORT_SCRIPT);
++            let arguments = [
++                "with spaces",
++                "$(touch unexpected)",
++                "`touch unexpected`",
++                "'single' \"double\"",
++                "",
++                "$HOME",
++                "--flag=a b",
++            ];
++
++            let result = report(&run(&root, "src/app/main.py", &arguments, &[]));
++            assert_eq!(result.arguments, arguments);
++            assert_eq!(
++                Path::new(&result.file),
++                root.join("src/app/main.py").as_path()
++            );
++            assert_eq!(Path::new(&result.cwd), root.as_path());
++            assert!(!root.join("unexpected").exists());
++            assert!(!root.join("src/app/unexpected").exists());
++        }
++
++        #[test]
++        fn explicit_interpreter_wins_over_project_files() {
++            let Some(python) = python3() else { return };
++            let (_temporary, root) = worktree();
++            write(&root.join("main.py"), REPORT_SCRIPT);
++            write(&root.join(".python-version"), "2.7\n");
++            write(&root.join("uv.lock"), "");
++            write(&root.join("poetry.lock"), "");
++            link_interpreter(&python, &root.join(".venv"));
++            let fake = "#!/bin/sh\nprintf 'fake:%s\\n' \"$0\" \"$@\"\n";
++            write_executable(&root.join("tools/fake $python"), fake);
++
++            for selected in [
++                root.join("tools/fake $python").display().to_string(),
++                "tools/fake $python".to_string(),
++            ] {
++                let output = run(
++                    &root,
++                    "main.py",
++                    &["a b", "$(touch unexpected)"],
++                    &[("RUN_FILE_PYTHON", &selected)],
++                );
++                assert!(output.status.success(), "{output:?}");
++                assert_eq!(
++                    String::from_utf8(output.stdout).expect("UTF-8 output"),
++                    format!(
++                        "fake:{}\nfake:{}\nfake:a b\nfake:$(touch unexpected)\n",
++                        root.join("tools/fake $python").display(),
++                        root.join("main.py").display()
++                    )
++                );
++            }
++            assert!(!root.join("unexpected").exists());
++
++            assert_fails_with(
++                &run(&root, "main.py", &[], &[("RUN_FILE_PYTHON", "-c")]),
++                "RUN_FILE_PYTHON must name one executable interpreter",
++            );
++            assert_fails_with(
++                &run(
++                    &root,
++                    "main.py",
++                    &[],
++                    &[("RUN_FILE_PYTHON", "zed-missing-python-interpreter")],
++                ),
++                "RUN_FILE_PYTHON interpreter not found",
++            );
++        }
++
++        #[test]
++        fn project_virtualenv_is_selected_and_version_conflicts_are_reported() {
++            let Some(python) = python3() else { return };
++            let (_temporary, root) = worktree();
++            write(&root.join("pkg/run.py"), REPORT_SCRIPT);
++            let pyproject = |requirement: &str| {
++                format!("[project]\nname = \"demo\"\nrequires-python = \"{requirement}\"\n")
++            };
++            write(&root.join("pyproject.toml"), &pyproject(">=3"));
++            let interpreter = link_interpreter(&python, &root.join(".venv"));
++
++            let result = report(&run(&root, "pkg/run.py", &["x y"], &[]));
++            assert_eq!(Path::new(&result.executable), interpreter.as_path());
++            assert_eq!(Path::new(&result.cwd), root.as_path());
++            assert_eq!(result.arguments, ["x y"]);
++
++            write(&root.join(".python-version"), "2.7\n");
++            assert_fails_with(
++                &run(&root, "pkg/run.py", &[], &[]),
++                "does not match the configured version 2.7",
++            );
++            fs::remove_file(root.join(".python-version")).expect("remove version pin");
++
++            write(&root.join("pyproject.toml"), &pyproject("<3"));
++            assert_fails_with(&run(&root, "pkg/run.py", &[], &[]), "does not satisfy <3");
++        }
++
++        #[test]
++        fn ambiguous_python_managers_require_an_explicit_interpreter() {
++            let Some(_) = python3() else { return };
++            let (_temporary, root) = worktree();
++            write(&root.join("app/main.py"), REPORT_SCRIPT);
++            write(&root.join("app/uv.lock"), "");
++            write(&root.join("app/poetry.lock"), "");
++            assert_fails_with(
++                &run(&root, "app/main.py", &[], &[]),
++                "Multiple Python managers found",
++            );
++        }
++
++        #[test]
++        fn uv_project_runs_in_its_existing_environment() {
++            let Some(_) = python3() else { return };
++            let Some(uv) = tool("uv") else {
++                eprintln!("skipping: uv is not on PATH");
++                return;
++            };
++            let (temporary, root) = worktree();
++            let project = root.join("service");
++            write(&project.join("bin/main.py"), REPORT_SCRIPT);
++            write(
++                &project.join("pyproject.toml"),
++                "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\n\
++                 dependencies = []\n\n[tool.uv]\npackage = false\n",
++            );
++            let cache = temporary.path().join("uv-cache");
++            let cache = cache.display().to_string();
++            let environment = [
++                ("UV_CACHE_DIR", cache.as_str()),
++                ("UV_PYTHON_DOWNLOADS", "never"),
++                ("UV_OFFLINE", "1"),
++            ];
++            for arguments in [&["lock"][..], &["venv", "--python", "python3", ".venv"][..]] {
++                let output = smol::block_on(
++                    Command::new(&uv)
++                        .args(arguments)
++                        .envs(environment)
++                        .env_remove("VIRTUAL_ENV")
++                        .current_dir(&project)
++                        .output(),
++                )
++                .expect("run uv");
++                assert!(output.status.success(), "uv {arguments:?}: {output:?}");
++            }
++
++            let result = report(&run(
++                &root,
++                "service/bin/main.py",
++                &["a b", "$(touch unexpected)"],
++                &environment,
++            ));
++            assert_eq!(
++                Path::new(&result.prefix),
++                project.join(".venv").as_path(),
++                "uv must run the project's .venv"
++            );
++            assert_eq!(Path::new(&result.cwd), project.as_path());
++            assert_eq!(result.arguments, ["a b", "$(touch unexpected)"]);
++            assert!(!project.join("unexpected").exists());
++
++            write(&project.join(".python-version"), "2.7\n");
++            assert_fails_with(
++                &run(&root, "service/bin/main.py", &[], &environment),
++                "does not match the configured version 2.7",
++            );
++        }
++    }
++}
+diff --git a/crates/project/src/run_profile_python.sh b/crates/project/src/run_profile_python.sh
+new file mode 100644
+index 0000000..e06fb25
+--- /dev/null
++++ b/crates/project/src/run_profile_python.sh
+@@ -0,0 +1,417 @@
++python_error() {
++    printf 'Run File: %s\n' "$1" >&2
++    exit 1
++}
++
++require_python_tool() {
++    has "$1" || python_error "$1 is required by $directory; make it available on PATH or explicitly select an interpreter."
++}
++
++toml_value() {
++    [ -f "$1" ] || return 0
++    awk -v table="$2" -v key="$3" '
++        BEGIN { inside = table == "" }
++        /^[[:space:]]*\[/ {
++            header = $0
++            sub(/^[[:space:]]*\[[[:space:]]*/, "", header)
++            sub(/[[:space:]]*\].*$/, "", header)
++            inside = header == table
++        }
++        inside && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
++            sub(/^[^=]*=[[:space:]]*/, "")
++            print
++            exit
++        }' "$1"
++}
++
++toml_table() {
++    [ -f "$1" ] && grep -Eq "^[[:space:]]*\[[[:space:]]*$2([[:space:]]*\.|[[:space:]]*\])" "$1"
++}
++
++find_hatch_environment() {
++    awk -v prefix="$2" '
++        $0 ~ ("^[[:space:]]*\\[" prefix "[A-Za-z0-9_-]+[[:space:].\\]]") {
++            name = $0
++            sub("^[[:space:]]*\\[" prefix, "", name)
++            sub(/[^A-Za-z0-9_-].*$/, "", name)
++            if (name == "default") { default_found = 1 }
++            if (!seen[name]++) { count++; only = name }
++        }
++        END {
++            if (default_found) print "default"
++            else if (count == 1) print only
++            else if (count > 1) print "?"
++        }' "$1"
++}
++
++file_directory=${run_file%/*}
++cd "${worktree_root:-/}"
++if [ -n "${RUN_FILE_PYTHON+x}" ]; then
++    case "$RUN_FILE_PYTHON" in
++        ''|-*) python_error 'RUN_FILE_PYTHON must name one executable interpreter.' ;;
++        /*) explicit_python=$RUN_FILE_PYTHON ;;
++        */*) explicit_python=$PWD/$RUN_FILE_PYTHON ;;
++        *) explicit_python=$(command -v "$RUN_FILE_PYTHON") ||
++               python_error "RUN_FILE_PYTHON interpreter not found: $RUN_FILE_PYTHON" ;;
++    esac
++    exec "$explicit_python" "$run_file" "$@"
++fi
++
++directory=${file_directory:-/}
++project_manifest=
++local_python=
++while :; do
++    pyproject="${directory%/}/pyproject.toml"
++    if [ -z "$project_manifest" ] && [ -f "$pyproject" ]; then
++        project_manifest=$pyproject
++    fi
++    locks=
++    [ ! -f "$directory/uv.lock" ] || locks="$locks uv"
++    [ ! -f "$directory/poetry.lock" ] || locks="$locks poetry"
++    [ ! -f "$directory/pdm.lock" ] || locks="$locks pdm"
++    [ ! -f "$directory/Pipfile.lock" ] || locks="$locks pipenv"
++    [ ! -f "$directory/pixi.lock" ] || locks="$locks pixi"
++    manifests=
++    if [ -f "$directory/uv.toml" ] || toml_table "$pyproject" 'tool\.uv'; then
++        manifests="$manifests uv"
++    fi
++    backend=$(toml_value "$pyproject" build-system build-backend)
++    if toml_table "$pyproject" 'tool\.poetry' ||
++        printf '%s\n' "$backend" | grep -Eq "^['\"]poetry(\.core)?\.masonry\.api['\"]"; then
++        manifests="$manifests poetry"
++    fi
++    if [ -f "$directory/pdm.toml" ] || [ -f "$directory/.pdm-python" ] ||
++        toml_table "$pyproject" 'tool\.pdm' ||
++        printf '%s\n' "$backend" | grep -Eq "^['\"]pdm\.backend['\"]"; then
++        manifests="$manifests pdm"
++    fi
++    [ ! -f "$directory/Pipfile" ] || manifests="$manifests pipenv"
++    if [ -f "$directory/pixi.toml" ] || toml_table "$pyproject" 'tool\.pixi'; then
++        manifests="$manifests pixi"
++    fi
++    hatch_environment=
++    hatch_manifest=$pyproject
++    if [ -f "$directory/hatch.toml" ]; then
++        hatch_manifest=$directory/hatch.toml
++        hatch_environment=$(find_hatch_environment "$hatch_manifest" 'envs[.]')
++    elif [ -f "$pyproject" ]; then
++        hatch_environment=$(find_hatch_environment "$hatch_manifest" 'tool[.]hatch[.]envs[.]')
++    fi
++    [ -z "$hatch_environment" ] || manifests="$manifests hatch"
++    conda_manifest=
++    for candidate in environment.yml environment.yaml conda.yml conda.yaml; do
++        if [ -f "$directory/$candidate" ]; then
++            [ -z "$conda_manifest" ] || conda_manifest='?'
++            [ -n "$conda_manifest" ] || conda_manifest=$directory/$candidate
++        fi
++    done
++    [ -z "$conda_manifest" ] || manifests="$manifests conda"
++
++    version_pin=
++    tool_pin=
++    if [ -f "$directory/.python-version" ]; then
++        version_pin=$(awk '{ sub(/#.*/, ""); for (i=1; i<=NF; i++) print $i }' "$directory/.python-version")
++        [ -n "$version_pin" ] || python_error "Empty Python version pin: $directory/.python-version"
++    fi
++    if [ -f "$directory/.tool-versions" ]; then
++        tool_pin=$(awk '$1 == "python" { for (i=2; i<=NF && $i !~ /^#/; i++) print $i; exit }' "$directory/.tool-versions")
++        if [ -z "$tool_pin" ] && grep -Eq '^[[:space:]]*python([[:space:]]|$)' "$directory/.tool-versions"; then
++            python_error "Empty Python version pin: $directory/.tool-versions"
++        fi
++    fi
++    # At the same depth a lock wins over a manifest; multiple locks (or multiple
++    # manifests without a lock) require an explicit selection, not a guess.
++    manager=${locks:-$manifests}
++    case "${manager# }" in
++        *' '*) python_error "Multiple Python managers found in $directory:$manager. Explicitly select an interpreter." ;;
++        ?*) manager=${manager# }; break ;;
++    esac
++    local_python=
++    for environment in .venv venv; do
++        for executable in python python3; do
++            candidate=$directory/$environment/bin/$executable
++            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
++                local_python=$candidate
++                break 2
++            fi
++        done
++    done
++    [ -z "$local_python$version_pin$tool_pin" ] || break
++    [ "${directory%/}" != "$worktree_root" ] || break
++    directory=${directory%/*}
++    directory=${directory:-/}
++done
++
++requirement=
++[ -z "$project_manifest" ] || requirement=$(toml_value "$project_manifest" project requires-python)
++manager_requirement=
++expected_prefix=
++
++# Check the actual interpreter, not its filename. Unsupported constraint
++# syntax is reported rather than silently treating it as an unrestricted version.
++check_python='
++import os
++import re
++import sys
++
++file, project, owner, manager, pin, tools, expected, *script_arguments = sys.argv[1:]
++version = tuple(sys.version_info[:3])
++
++def abort(message):
++    sys.exit("Run File: " + message)
++
++def check_pin(pin):
++    choices = pin.split()
++    comparable = [p for p in choices if re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", p)]
++    if not choices or any(version[:len(p.split("."))] == tuple(map(int, p.split(".")))
++                          for p in comparable):
++        return
++    if len(comparable) == len(choices):
++        abort("Python {} does not match the configured version {}".format(
++            ".".join(map(str, version)), " or ".join(choices)))
++    abort("cannot verify Python selector {!r} outside its version manager; explicitly select an interpreter".format(pin))
++
++def check_spec(raw):
++    if not raw:
++        return
++    quoted = re.match(r"""^\s*(["\x27])(.*?)\1\s*(?:#.*)?\Z""", raw)
++    spec = (quoted.group(2) if quoted else raw).strip()
++    if spec == "*":
++        return
++
++    def clause_matches(clause):
++        match = re.fullmatch(r"\s*(~=|==|!=|>=|<=|[=<>^~])?\s*([0-9]+(?:\.[0-9]+){0,2})(\.\*)?\s*", clause)
++        if not match:
++            abort("cannot check Python requirement {!r}; explicitly select an interpreter".format(spec))
++        operator, release, wildcard = match.groups()
++        parts = tuple(map(int, release.split(".")))
++        padded = parts + (0,) * (3 - len(parts))
++        if operator in (None, "=") or wildcard:
++            same_prefix = version[:len(parts)] == parts
++            return not same_prefix if operator == "!=" else same_prefix
++        if operator in ("~=", "^", "~"):
++            if operator == "^":
++                index = next((i for i, part in enumerate(parts) if part), len(parts) - 1)
++            else:
++                index = 0 if len(parts) == 1 else (len(parts) - 2 if operator == "~=" else 1)
++            upper = padded[:index] + (padded[index] + 1,) + (0,) * (2 - index)
++            return padded <= version < upper
++        return {"==": version == padded, "!=": version != padded,
++                ">=": version >= padded, "<=": version <= padded,
++                ">": version > padded, "<": version < padded}[operator]
++
++    if not any(all(clause_matches(clause) for clause in alternative.split(","))
++               for alternative in spec.split("||")):
++        abort("Python {} does not satisfy {}".format(".".join(map(str, version)), spec))
++
++if expected == "@activated":
++    expected = os.environ.get("CONDA_PREFIX", "")
++    if not expected:
++        abort("the manager did not activate an existing Python environment")
++if expected and os.path.realpath(sys.prefix) != os.path.realpath(expected):
++    abort("the manager selected Python outside the intended environment")
++check_pin(pin)
++check_pin(tools)
++check_spec(project)
++check_spec(owner)
++check_spec(manager)
++if file:
++    os.execv(sys.executable, [sys.executable, file, *script_arguments])
++'
++
++run_existing_python() {
++    case "$1" in
++        /*) [ -f "$1" ] && [ -x "$1" ] || python_error "Python interpreter is not executable: $1" ;;
++        *) python_error "No existing Python interpreter reported for $directory; provision it explicitly." ;;
++    esac
++    selected_python=$1
++    shift
++    run_python "$@"
++}
++
++run_python() {
++    set -- -I -c "$check_python" "$run_file" "$requirement" "$owner_requirement" "$manager_requirement" \
++        "$version_pin" "$tool_pin" "$expected_prefix" "$@"
++    case "$manager" in
++        uv)
++            if [ -n "$expected_prefix" ]; then
++                exec uv run --project "$directory" --locked --no-sync --offline --no-python-downloads \
++                    --python "$selected_python" -- "$selected_python" "$@"
++            fi
++            ;;
++        pixi)
++            exec pixi run --manifest-path "$pixi_manifest" --locked --no-install -- python "$@"
++            ;;
++        conda)
++            if has conda; then
++                exec conda run --no-capture-output --name="$conda_name" python "$@"
++            fi
++            require_python_tool micromamba
++            exec micromamba run --name="$conda_name" python "$@"
++            ;;
++    esac
++    exec "$selected_python" "$@"
++}
++
++if [ -n "$manager$local_python$version_pin$tool_pin" ]; then
++    cd "$directory"
++fi
++owner_requirement=
++if [ -n "$manager" ] && [ "$pyproject" != "$project_manifest" ]; then
++    owner_requirement=$(toml_value "$pyproject" project requires-python)
++fi
++case "$manager" in
++    uv)
++        require_python_tool uv
++        unset VIRTUAL_ENV CONDA_PREFIX UV_ACTIVE UV_FROZEN UV_NO_PROJECT
++        if [ ! -f "$pyproject" ] && [ ! -f "$directory/uv.lock" ]; then
++            # A standalone uv.toml configures interpreter discovery, not a project.
++            selected_python=$(uv python find --no-project --offline --no-python-downloads)
++            run_existing_python "$selected_python" "$@"
++        fi
++        # uv python find can report an unrelated ancestor's .venv. Resolve
++        # and use the existing workspace environment explicitly instead.
++        workspace=$(uv workspace dir --offline --no-python-downloads --project "$directory" 2>/dev/null) ||
++            workspace=$directory
++        case "$workspace/" in
++            "$worktree_root/"*) ;;
++            *) python_error "The uv workspace is outside the worktree: $workspace" ;;
++        esac
++        case "${UV_PROJECT_ENVIRONMENT:-.venv}" in
++            /*) expected_prefix=$UV_PROJECT_ENVIRONMENT ;;
++            *) expected_prefix="${workspace%/}/${UV_PROJECT_ENVIRONMENT:-.venv}" ;;
++        esac
++        selected_python="${expected_prefix%/}/bin/python"
++        [ -f "$expected_prefix/pyvenv.cfg" ] && [ -x "$selected_python" ] ||
++            python_error "No existing uv project environment in $directory. Run uv sync explicitly."
++        manager_requirement=$(toml_value "$workspace/uv.lock" '' requires-python)
++        "$selected_python" -I -c "$check_python" '' "$requirement" "$owner_requirement" "$manager_requirement" \
++            "$version_pin" "$tool_pin" "$expected_prefix"
++        # --no-sync alone can create a venv and does not check lock freshness.
++        uv lock --check --offline --no-python-downloads --project "$directory" ||
++            python_error "uv could not verify the lock for $directory. Run uv sync explicitly."
++        export UV_PROJECT_ENVIRONMENT="$expected_prefix"
++        run_python "$@"
++        ;;
++    poetry)
++        require_python_tool poetry
++        unset VIRTUAL_ENV CONDA_PREFIX
++        # poetry run can create an environment; env info only queries it.
++        manager_requirement=$(toml_value "$pyproject" tool.poetry.dependencies python)
++        selected_python=$(poetry env info --executable) ||
++            python_error "No existing Poetry environment in $directory. Run poetry install explicitly."
++        run_existing_python "$selected_python" "$@"
++        ;;
++    pdm)
++        require_python_tool pdm
++        [ -f "$directory/.pdm-python" ] || [ -x "$directory/.venv/bin/python" ] ||
++            python_error "No saved PDM interpreter in $directory. Select or provision it with PDM explicitly."
++        # Prevent PDM from creating a venv during interpreter selection.
++        selected_python=$(PDM_VENV_AUTO_CREATE=false PDM_IGNORE_ACTIVE_VENV=1 pdm info --python) ||
++            python_error "PDM could not find its configured interpreter in $directory."
++        if [ ! -f "$directory/.pdm-python" ]; then
++            expected_prefix=$directory/.venv
++        fi
++        run_existing_python "$selected_python" "$@"
++        ;;
++    pipenv)
++        require_python_tool pipenv
++        [ -f "$directory/Pipfile" ] || python_error "Pipfile is missing in $directory."
++        manager_requirement=$(toml_value "$directory/Pipfile" requires python_full_version)
++        [ -n "$manager_requirement" ] ||
++            manager_requirement=$(toml_value "$directory/Pipfile" requires python_version)
++        selected_python=$(PIPENV_PIPFILE="$directory/Pipfile" PIPENV_IGNORE_VIRTUALENVS=1 \
++            PIPENV_DONT_LOAD_ENV=1 pipenv --py) ||
++            python_error "No existing Pipenv environment in $directory. Run pipenv sync explicitly."
++        run_existing_python "$selected_python" "$@"
++        ;;
++    pixi)
++        require_python_tool pixi
++        pixi_manifest=$pyproject
++        [ ! -f "$directory/pixi.toml" ] || pixi_manifest=$directory/pixi.toml
++        unset CONDA_PREFIX
++        expected_prefix=@activated
++        run_python "$@"
++        ;;
++    hatch)
++        [ "$hatch_environment" != '?' ] ||
++            python_error "Multiple Hatch environments in $directory and no default. Explicitly select an interpreter."
++        require_python_tool hatch
++        # hatch run may provision environments and sync changed dependencies.
++        hatch_prefix=$(hatch env find "$hatch_environment") ||
++            python_error "Could not locate Hatch environment $hatch_environment in $directory."
++        [ -n "$hatch_prefix" ] && [ -x "$hatch_prefix/bin/python" ] ||
++            python_error "Hatch environment $hatch_environment is not ready. Run hatch env create explicitly."
++        case "$hatch_manifest" in
++            */hatch.toml) hatch_table=envs ;;
++            *) hatch_table=tool.hatch.envs ;;
++        esac
++        manager_requirement=$(toml_value "$hatch_manifest" "$hatch_table.$hatch_environment" python)
++        run_existing_python "$hatch_prefix/bin/python" "$@"
++        ;;
++    conda)
++        [ "$conda_manifest" != '?' ] ||
++            python_error "Multiple Conda environment files in $directory. Explicitly select an interpreter."
++        conda_name=$(awk '/^name:[[:space:]]*/ {
++            sub(/^name:[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, "")
++            gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, ""); print; exit
++        }' "$conda_manifest")
++        case "$conda_name" in
++            ''|*[!a-zA-Z0-9_.-]*|base|root)
++                python_error "No unambiguous project environment name in $conda_manifest. Explicitly select an interpreter."
++                ;;
++        esac
++        manager_requirement=$(awk '/^[[:space:]]*-[[:space:]]+["\047]?python([<>=!~[:space:]]|$)/ {
++            sub(/^[[:space:]]*-[[:space:]]+["\047]?python[[:space:]]*/, "")
++            sub(/[[:space:]"\047]*([[:space:]]+#.*)?$/, ""); print; exit
++        }' "$conda_manifest")
++        unset CONDA_PREFIX
++        expected_prefix=@activated
++        run_python "$@"
++        ;;
++esac
++
++if [ -n "$local_python" ]; then
++    # pyenv/mise-specific selectors need the manager to resolve their meaning.
++    if ! printf '%s\n' "$version_pin" "$tool_pin" | grep -Eq '[^0-9.]'; then
++        run_existing_python "$local_python" "$@"
++    fi
++fi
++if [ -n "$tool_pin" ]; then
++    if has mise; then
++        selected_python=$(mise which python) ||
++            python_error "mise could not resolve the installed Python declared in $directory/.tool-versions."
++    else
++        require_python_tool asdf
++        unset ASDF_PYTHON_VERSION
++        selected_python=$(asdf which python) ||
++            python_error "asdf could not resolve the installed Python declared in $directory/.tool-versions."
++    fi
++    tool_pin=$(printf '%s\n' "$tool_pin" | grep -Ex '[0-9]+(\.[0-9]+){0,2}' || :)
++    run_existing_python "$selected_python" "$@"
++fi
++if [ -n "$version_pin" ]; then
++    if has pyenv; then
++        unset PYENV_VERSION
++        export PYENV_DIR="$directory"
++        selected_python=$(pyenv which python) ||
++            python_error "pyenv could not resolve the installed Python declared in $directory/.python-version."
++        version_pin=$(printf '%s\n' "$version_pin" | grep -Ex '[0-9]+(\.[0-9]+){0,2}' || :)
++        run_existing_python "$selected_python" "$@"
++    fi
++    if has uv && ! printf '%s\n' "$version_pin" | grep -Eq '[^0-9.]'; then
++        selected_python=$(uv python find --no-project --offline --no-python-downloads) ||
++            python_error "uv could not resolve the installed Python declared in $directory/.python-version."
++        run_existing_python "$selected_python" "$@"
++    fi
++    python_error "A Python version is pinned in $directory/.python-version. Install pyenv or explicitly select an interpreter."
++fi
++
++if has python3; then
++    selected_python=$(command -v python3)
++elif has python; then
++    selected_python=$(command -v python)
++else
++    python_error 'Python 3 not found; install it or explicitly select an interpreter.'
++fi
++run_existing_python "$selected_python" "$@"
+diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
+index 1dff248..597f5fb 100644
+--- a/crates/project/src/task_inventory.rs
++++ b/crates/project/src/task_inventory.rs
+@@ -288,6 +288,14 @@ impl TaskContexts {
+ }
+ 
+ impl TaskSourceKind {
++    pub fn is_project_run_configuration(&self, worktree: WorktreeId) -> bool {
++        matches!(
++            self,
++            Self::Worktree { id, directory_in_worktree, .. }
++                if *id == worktree && directory_in_worktree.as_unix_str() == ".zed"
++        )
++    }
++
+     pub fn to_id_base(&self) -> String {
+         match self {
+             Self::UserInput => "oneshot".to_string(),
+@@ -754,6 +762,30 @@ impl Inventory {
+         self.templates_from_settings.worktree_scenarios(worktree)
+     }
+ 
++    /// Named run configurations from the root `.zed/tasks.json` of this worktree.
++    pub fn project_run_configurations(
++        &self,
++        worktree: WorktreeId,
++    ) -> impl '_ + Iterator<Item = String> {
++        self.worktree_templates_from_settings(worktree)
++            .filter_map(move |(source, task)| {
++                source
++                    .is_project_run_configuration(worktree)
++                    .then_some(task.label)
++            })
++    }
++
++    pub fn project_run_configuration(
++        &self,
++        worktree: WorktreeId,
++        label: &str,
++    ) -> Option<(TaskSourceKind, TaskTemplate)> {
++        self.worktree_templates_from_settings(worktree)
++            .find(|(source, task)| {
++                source.is_project_run_configuration(worktree) && task.label == label
++            })
++    }
++
+     /// Updates in-memory task metadata from the JSON string given.
+     /// Will fail if the JSON is not a valid array of objects, but will continue if any object will not parse into a [`TaskTemplate`].
+     ///
+diff --git a/crates/project/src/task_store.rs b/crates/project/src/task_store.rs
+index df5e6bd..68ee827 100644
+--- a/crates/project/src/task_store.rs
++++ b/crates/project/src/task_store.rs
+@@ -282,8 +282,10 @@ impl TaskStore {
+             .map(|json| json.trim())
+             .filter(|json| !json.is_empty());
+ 
+-        task_inventory.update(cx, |inventory, _| {
+-            inventory.update_file_based_tasks(location, raw_tasks_json)
++        task_inventory.update(cx, |inventory, cx| {
++            let result = inventory.update_file_based_tasks(location, raw_tasks_json);
++            cx.notify();
++            result
+         })
+     }
+ 
+diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
+index 3e31be7..a87532c 100644
+--- a/crates/project_panel/src/project_panel.rs
++++ b/crates/project_panel/src/project_panel.rs
+@@ -60,9 +60,10 @@ use std::{
+ use svg_preview::svg_preview_view::SvgPreviewView;
+ use theme_settings::ThemeSettings;
+ use ui::{
+-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
+-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
+-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
++    ContextMenu, ContextMenuEntry, DecoratedIcon, IconDecoration, IconDecorationKind,
++    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
++    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
++    WithScrollbar, prelude::*,
+ };
+ use util::{
+     ResultExt, TryFutureExt,
+@@ -1164,6 +1165,20 @@ impl ProjectPanel {
+             let is_markdown =
+                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
+             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
++            let relative_path = entry.path.as_std_path();
++            let can_run_file = project.is_local()
++                && !is_dir
++                && !is_root
++                && project::run_profile::is_run_profile_file(relative_path);
++            let run_file = can_run_file.then(|| {
++                (
++                    format!("Run '{}'", file_name.display()),
++                    zed_actions::RunProjectFile {
++                        worktree: worktree_id.to_usize(),
++                        path: relative_path.to_path_buf(),
++                    },
++                )
++            });
+ 
+             let settings = ProjectPanelSettings::get_global(cx);
+             let visible_worktrees_count = project.visible_worktrees(cx).count();
+@@ -1215,6 +1230,18 @@ impl ProjectPanel {
+                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+                             })
+                             .action("Open in Terminal", Box::new(OpenInTerminal))
++                            .when_some(run_file, |menu, (label, action)| {
++                                let focus = self.focus_handle.clone();
++                                menu.item(
++                                    ContextMenuEntry::new(label)
++                                        .icon(IconName::PlayFilled)
++                                        .icon_color(Color::Success)
++                                        .action(Box::new(action.clone()))
++                                        .handler(move |window, cx| {
++                                            focus.dispatch_action(&action, window, cx);
++                                        }),
++                                )
++                            })
+                             .when(is_markdown, |menu| {
+                                 menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
+                             })
+diff --git a/crates/project_panel/src/project_panel_tests.rs b/crates/project_panel/src/project_panel_tests.rs
+index a11c970..e3fbcbd 100644
+--- a/crates/project_panel/src/project_panel_tests.rs
++++ b/crates/project_panel/src/project_panel_tests.rs
+@@ -21,7 +21,11 @@ use project::{FakeFs, ProjectPath};
+ use serde_json::json;
+ use settings::{FolderIndicator, ProjectPanelAutoOpenSettings, SettingsStore, SplicingVec};
+ use smallvec::smallvec;
+-use std::path::{Path, PathBuf};
++use std::{
++    cell::RefCell,
++    path::{Path, PathBuf},
++    rc::Rc,
++};
+ use util::{path, paths::PathStyle, rel_path::rel_path};
+ use workspace::{
+     AppState, ItemHandle, MultiWorkspace, Pane, Workspace,
+@@ -14092,3 +14096,76 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
+         size(viewport.size.width, row_height),
+     )
+ }
++
++#[gpui::test]
++async fn test_run_file_context_menu_entry(cx: &mut gpui::TestAppContext) {
++    init_test(cx);
++    let fs = FakeFs::new(cx.executor());
++    fs.insert_tree(
++        path!("/root"),
++        json!({
++            "script.py": "",
++            "README.md": "",
++            "src": { "tool.py": "" },
++        }),
++    )
++    .await;
++    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
++    let worktree_id = project.read_with(cx, |project, cx| {
++        project
++            .worktrees(cx)
++            .next()
++            .expect("project has a worktree")
++            .read(cx)
++            .id()
++    });
++    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
++    let workspace = window
++        .read_with(cx, |mw, _| mw.workspace().clone())
++        .unwrap();
++    let cx = &mut VisualTestContext::from_window(window.into(), cx);
++    let requested = Rc::new(RefCell::new(Vec::new()));
++    let panel = workspace.update_in(cx, |workspace, window, cx| {
++        let requested = requested.clone();
++        workspace.register_action(move |_, action: &zed_actions::RunProjectFile, _, _| {
++            requested
++                .borrow_mut()
++                .push((action.worktree, action.path.clone()));
++        });
++        let panel = ProjectPanel::new(workspace, window, cx);
++        workspace.add_panel(panel.clone(), window, cx);
++        workspace.open_panel::<ProjectPanel>(window, cx);
++        panel
++    });
++    cx.run_until_parked();
++
++    let open_menu = |path: &str, cx: &mut VisualTestContext| {
++        let entry_id = find_project_entry(&panel, path, cx).expect("entry exists");
++        panel.update_in(cx, |panel, window, cx| {
++            panel.deploy_context_menu(ContextMenuPlacement::AtEntry, entry_id, window, cx);
++        });
++        cx.run_until_parked();
++        cx.update(|window, _| window.refresh());
++        cx.run_until_parked();
++        assert!(
++            cx.debug_bounds("MENU_ITEM-Open in Terminal").is_some(),
++            "the context menu for {path} is rendered"
++        );
++    };
++
++    open_menu("root/README.md", cx);
++    assert!(cx.debug_bounds("MENU_ITEM-Run 'README.md'").is_none());
++    open_menu("root/src", cx);
++    assert!(cx.debug_bounds("MENU_ITEM-Run 'src'").is_none());
++
++    open_menu("root/script.py", cx);
++    let run_entry = cx
++        .debug_bounds("MENU_ITEM-Run 'script.py'")
++        .expect("Run entry for a supported file");
++    cx.simulate_click(run_entry.center(), gpui::Modifiers::none());
++    cx.run_until_parked();
++    assert_eq!(
++        *requested.borrow(),
++        [(worktree_id.to_usize(), PathBuf::from("script.py"))]
++    );
++}
+diff --git a/crates/tasks_ui/Cargo.toml b/crates/tasks_ui/Cargo.toml
+index 0d07c9f..62f4abd 100644
+--- a/crates/tasks_ui/Cargo.toml
++++ b/crates/tasks_ui/Cargo.toml
+@@ -18,11 +18,14 @@ collections.workspace = true
+ editor.workspace = true
+ file_icons.workspace = true
+ fuzzy.workspace = true
++futures.workspace = true
+ itertools.workspace = true
+ gpui.workspace = true
+ menu.workspace = true
+ picker.workspace = true
+ project.workspace = true
++serde_json.workspace = true
++settings.workspace = true
+ task.workspace = true
+ tree-sitter.workspace = true
+ tree-sitter-json.workspace = true
+@@ -39,7 +42,6 @@ language = { workspace = true, features = ["test-support"] }
+ languages = { workspace = true, features = ["test-support"] }
+ node_runtime.workspace = true
+ project = { workspace = true, features = ["test-support"] }
+-serde_json.workspace = true
+ settings = { workspace = true, features = ["test-support"] }
+ tree-sitter-rust.workspace = true
+ tree-sitter-typescript.workspace = true
+diff --git a/crates/tasks_ui/src/run_configuration_editor.rs b/crates/tasks_ui/src/run_configuration_editor.rs
+new file mode 100644
+index 0000000..6b161ae
+--- /dev/null
++++ b/crates/tasks_ui/src/run_configuration_editor.rs
+@@ -0,0 +1,1115 @@
++use std::{path::Path, rc::Rc};
++
++use anyhow::{Context as _, Result, ensure};
++use collections::{HashMap, HashSet};
++use editor::{Editor, EditorEvent};
++use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task};
++use language::language_settings::SoftWrap;
++use task::TaskTemplate;
++use ui::{ListItem, ModalFooter, ModalHeader, Tooltip, prelude::*};
++use util::{ResultExt as _, rel_path::RelPath};
++use workspace::{DismissDecision, ModalView};
++
++use super::run_configuration_settings::RunConfigurationDraft;
++
++const SCRIPT_PATH: &str = "RUN_FILE_RELATIVE";
++const SCRIPT_ROOT: &str = "RUN_FILE_ROOT";
++const PYTHON_INTERPRETER: &str = "RUN_FILE_PYTHON";
++const PROJECT_ROOT: &str = "$ZED_WORKTREE_ROOT";
++
++type SaveConfigurations = dyn Fn(
++    Vec<RunConfigurationDraft>,
++    Option<String>,
++    &mut Window,
++    &mut Context<RunConfigurationsEditor>,
++) -> Task<Result<()>>;
++
++pub(super) struct RunConfigurationsEditor {
++    profiles: Vec<Profile>,
++    current: Option<usize>,
++    form: Option<Form>,
++    advanced: bool,
++    focus_handle: FocusHandle,
++    error: Option<SharedString>,
++    saving: bool,
++    save: Rc<SaveConfigurations>,
++}
++
++struct Profile {
++    draft: RunConfigurationDraft,
++    values: FieldValues,
++}
++
++impl Profile {
++    fn new(draft: RunConfigurationDraft) -> Self {
++        let template = &draft.template;
++        let script = template.env.get(SCRIPT_PATH).map(|stored_path| {
++            let path = stored_path.replace("$$", "$");
++            let path_editable = generated_script(&path)
++                .is_some_and(|generated| generated.command == template.command);
++            let python_interpreter = Path::new(&path)
++                .extension()
++                .is_some_and(|extension| extension == "py")
++                .then(|| {
++                    template
++                        .env
++                        .get(PYTHON_INTERPRETER)
++                        .map(|interpreter| interpreter.replace("$$", "$"))
++                        .unwrap_or_default()
++                });
++            ScriptFields {
++                path,
++                path_editable,
++                python_interpreter,
++            }
++        });
++        let mut environment = template
++            .env
++            .iter()
++            .filter(|(key, _)| !is_managed_variable(key, script.as_ref()))
++            .map(|(key, value)| format!("{key}={}", encode_line(value)))
++            .collect::<Vec<_>>();
++        environment.sort();
++        let values = FieldValues {
++            name: template.label.clone(),
++            command: template.command.clone(),
++            directory: template
++                .cwd
++                .clone()
++                .filter(|directory| directory != PROJECT_ROOT)
++                .unwrap_or_default(),
++            arguments: template
++                .args
++                .iter()
++                .map(|argument| {
++                    if argument.is_empty() {
++                        "json:\"\"".into()
++                    } else {
++                        encode_line(argument)
++                    }
++                })
++                .collect::<Vec<_>>()
++                .join("\n"),
++            environment: environment.join("\n"),
++            script,
++        };
++        Self { draft, values }
++    }
++
++    fn validate(&self) -> Result<RunConfigurationDraft> {
++        let values = &self.values;
++        let mut draft = self.draft.clone();
++        let template = &mut draft.template;
++        ensure!(!values.name.trim().is_empty(), "Enter a name.");
++        ensure!(
++            !values.name.contains(['\n', '\r', '\0']),
++            "Name must be a single line."
++        );
++        ensure!(
++            !values.command.trim().is_empty() && !values.command.contains('\0'),
++            "Enter a valid command."
++        );
++        ensure!(
++            !values.directory.contains(['\n', '\r', '\0']),
++            "Working directory must be a single line."
++        );
++
++        template.label.clone_from(&values.name);
++        if values.script.is_none() {
++            template.command.clone_from(&values.command);
++        }
++        // The project root is shown as an empty field; an explicit
++        // $ZED_WORKTREE_ROOT is kept so unchanged profiles are not rewritten.
++        let shown_directory = template
++            .cwd
++            .as_deref()
++            .filter(|directory| *directory != PROJECT_ROOT)
++            .unwrap_or_default();
++        if values.directory != shown_directory {
++            template.cwd = (!values.directory.is_empty()).then(|| values.directory.clone());
++        }
++        template.args = values
++            .arguments
++            .lines()
++            .enumerate()
++            .filter(|(_, line)| !line.is_empty())
++            .map(|(index, line)| {
++                decode_line(line).with_context(|| format!("Arguments, line {}", index + 1))
++            })
++            .collect::<Result<Vec<_>>>()?;
++        let mut environment = parse_environment(&values.environment, values.script.as_ref())?;
++        if let Some(script) = &values.script {
++            if let Some(root) = template.env.get(SCRIPT_ROOT) {
++                environment.insert(SCRIPT_ROOT.into(), root.clone());
++            }
++            if let Some(stored_path) = template.env.get(SCRIPT_PATH) {
++                let updated_path = if script.path_editable
++                    && script.path != stored_path.replace("$$", "$")
++                {
++                    generated_script(&script.path)
++                        .filter(|generated| generated.command == template.command)
++                        .and_then(|generated| generated.env.get(SCRIPT_PATH).cloned())
++                        .context("Script path must be a project-relative path supported by the same runner.")?
++                } else {
++                    stored_path.clone()
++                };
++                environment.insert(SCRIPT_PATH.into(), updated_path);
++            }
++            if let Some(interpreter) = &script.python_interpreter {
++                ensure!(
++                    !interpreter.contains(['\n', '\r', '\0']) && !interpreter.starts_with('-'),
++                    "Python interpreter must be an executable name or path, without arguments."
++                );
++                if !interpreter.trim().is_empty() {
++                    let stored = template
++                        .env
++                        .get(PYTHON_INTERPRETER)
++                        .filter(|stored| stored.replace("$$", "$") == *interpreter)
++                        .cloned()
++                        .unwrap_or_else(|| interpreter.replace('$', "$$"));
++                    environment.insert(PYTHON_INTERPRETER.into(), stored);
++                }
++            }
++        }
++        template.env = environment;
++        Ok(draft)
++    }
++
++    fn name(&self) -> &str {
++        if self.values.name.trim().is_empty() {
++            "Unnamed Configuration"
++        } else {
++            &self.values.name
++        }
++    }
++}
++
++#[derive(Clone)]
++struct FieldValues {
++    name: String,
++    command: String,
++    directory: String,
++    arguments: String,
++    environment: String,
++    script: Option<ScriptFields>,
++}
++
++#[derive(Clone)]
++struct ScriptFields {
++    path: String,
++    path_editable: bool,
++    python_interpreter: Option<String>,
++}
++
++struct Form {
++    name: Entity<Editor>,
++    command: Entity<Editor>,
++    directory: Entity<Editor>,
++    arguments: Entity<Editor>,
++    environment: Entity<Editor>,
++    script_path: Option<Entity<Editor>>,
++    python_interpreter: Option<Entity<Editor>>,
++    _name_subscription: Subscription,
++}
++
++impl Form {
++    fn new(
++        profile: &Profile,
++        window: &mut Window,
++        cx: &mut Context<RunConfigurationsEditor>,
++    ) -> Self {
++        let values = &profile.values;
++        let mut create = |text: &str, multiline: bool, placeholder: Option<&str>| {
++            cx.new(|cx| {
++                let mut editor = if multiline {
++                    Editor::multi_line(window, cx)
++                } else {
++                    Editor::single_line(window, cx)
++                };
++                editor.set_use_modal_editing(false);
++                editor.set_show_gutter(false, cx);
++                editor.set_show_indent_guides(false, cx);
++                editor.set_show_wrap_guides(false, cx);
++                editor.disable_scrollbars_and_minimap(window, cx);
++                editor.set_soft_wrap_mode(SoftWrap::None, cx);
++                editor.set_text(text, window, cx);
++                if let Some(placeholder) = placeholder {
++                    editor.set_placeholder_text(placeholder, window, cx);
++                }
++                editor
++            })
++        };
++        let name = create(&values.name, false, None);
++        let command = create(&values.command, true, None);
++        let directory = create(&values.directory, false, None);
++        let arguments = create(&values.arguments, true, None);
++        let environment = create(&values.environment, true, None);
++        let script_path = values
++            .script
++            .as_ref()
++            .filter(|script| script.path_editable)
++            .map(|script| create(&script.path, false, None));
++        let python_interpreter = values
++            .script
++            .as_ref()
++            .and_then(|script| script.python_interpreter.as_deref())
++            .map(|interpreter| {
++                create(
++                    interpreter,
++                    false,
++                    Some("Automatic (Zed selection or project environment)"),
++                )
++            });
++        if values.script.is_some() {
++            command.update(cx, |editor, _| editor.set_read_only(true));
++        }
++        let name_subscription = cx.subscribe(&name, |_, _, event, cx| {
++            if matches!(event, EditorEvent::BufferEdited) {
++                cx.notify();
++            }
++        });
++        Self {
++            name,
++            command,
++            directory,
++            arguments,
++            environment,
++            script_path,
++            python_interpreter,
++            _name_subscription: name_subscription,
++        }
++    }
++
++    fn capture(&self, profile: &mut Profile, cx: &App) {
++        let values = &mut profile.values;
++        values.name = self.name.read(cx).text(cx);
++        values.directory = self.directory.read(cx).text(cx);
++        values.arguments = self.arguments.read(cx).text(cx);
++        values.environment = self.environment.read(cx).text(cx);
++        if let Some(script) = &mut values.script {
++            if let Some(path_editor) = &self.script_path {
++                script.path = path_editor.read(cx).text(cx);
++            }
++            if let Some(interpreter_editor) = &self.python_interpreter {
++                script.python_interpreter = Some(interpreter_editor.read(cx).text(cx));
++            }
++        } else {
++            let command = self.command.read(cx).text(cx);
++            if command != values.command.replace("\r\n", "\n") {
++                values.command = command;
++            }
++        }
++    }
++
++    fn set_saving(&self, saving: bool, script: bool, cx: &mut App) {
++        for editor in [
++            &self.name,
++            &self.directory,
++            &self.arguments,
++            &self.environment,
++        ]
++        .into_iter()
++        .chain(self.script_path.iter())
++        .chain(self.python_interpreter.iter())
++        {
++            editor.update(cx, |editor, _| editor.set_read_only(saving));
++        }
++        self.command
++            .update(cx, |editor, _| editor.set_read_only(saving || script));
++    }
++}
++
++impl RunConfigurationsEditor {
++    pub(super) fn new(
++        drafts: Vec<RunConfigurationDraft>,
++        selected: Option<String>,
++        save: impl Fn(
++            Vec<RunConfigurationDraft>,
++            Option<String>,
++            &mut Window,
++            &mut Context<Self>,
++        ) -> Task<Result<()>>
++        + 'static,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let profiles = drafts.into_iter().map(Profile::new).collect::<Vec<_>>();
++        let current = selected
++            .and_then(|selected| {
++                profiles
++                    .iter()
++                    .position(|profile| profile.values.name == selected)
++            })
++            .or_else(|| (!profiles.is_empty()).then_some(0));
++        let form = current
++            .and_then(|index| profiles.get(index))
++            .map(|profile| Form::new(profile, window, cx));
++        Self {
++            profiles,
++            current,
++            form,
++            advanced: false,
++            focus_handle: cx.focus_handle(),
++            error: None,
++            saving: false,
++            save: Rc::new(save),
++        }
++    }
++
++    fn current_profile(&self) -> Option<&Profile> {
++        self.current.and_then(|index| self.profiles.get(index))
++    }
++
++    fn capture(&mut self, cx: &App) {
++        if let Some(profile) = self.current.and_then(|index| self.profiles.get_mut(index))
++            && let Some(form) = &self.form
++        {
++            form.capture(profile, cx);
++        }
++    }
++
++    fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
++        self.current = index;
++        self.form = self
++            .current_profile()
++            .map(|profile| Form::new(profile, window, cx));
++        self.advanced = false;
++        self.error = None;
++        let focus_handle = self.focus_handle(cx);
++        cx.defer_in(window, move |_, window, cx| focus_handle.focus(window, cx));
++        cx.notify();
++    }
++
++    fn unique_name(&self, base: &str) -> String {
++        let mut name = base.to_owned();
++        let mut suffix = 2;
++        while self
++            .profiles
++            .iter()
++            .any(|profile| profile.values.name == name)
++        {
++            name = format!("{base} {suffix}");
++            suffix += 1;
++        }
++        name
++    }
++
++    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.capture(cx);
++        self.profiles.push(Profile::new(RunConfigurationDraft {
++            original_index: None,
++            template: TaskTemplate {
++                label: self.unique_name("New Configuration"),
++                show_summary: true,
++                show_command: true,
++                ..TaskTemplate::default()
++            },
++        }));
++        self.select(Some(self.profiles.len() - 1), window, cx);
++    }
++
++    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.capture(cx);
++        if let Some(profile) = self.current_profile() {
++            let mut draft = profile.draft.clone();
++            draft.original_index = None;
++            let mut values = profile.values.clone();
++            values.name = self.unique_name(&format!("{} Copy", profile.name()));
++            self.profiles.push(Profile { draft, values });
++            self.select(Some(self.profiles.len() - 1), window, cx);
++        }
++    }
++
++    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if let Some(index) = self.current.filter(|&index| index < self.profiles.len()) {
++            self.profiles.remove(index);
++            let next = self
++                .profiles
++                .len()
++                .checked_sub(1)
++                .map(|last| index.min(last));
++            self.select(next, window, cx);
++        }
++    }
++
++    fn cancel(&mut self, cx: &mut Context<Self>) {
++        if !self.saving {
++            cx.emit(DismissEvent);
++        }
++    }
++
++    fn start_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.saving {
++            return;
++        }
++        self.capture(cx);
++        let mut drafts = Vec::with_capacity(self.profiles.len());
++        let mut names = HashSet::default();
++        for (index, profile) in self.profiles.iter().enumerate() {
++            let draft = profile.validate().and_then(|draft| {
++                ensure!(
++                    names.insert(draft.template.label.clone()),
++                    "Configuration names must be unique."
++                );
++                Ok(draft)
++            });
++            match draft {
++                Ok(draft) => drafts.push(draft),
++                Err(error) => {
++                    let message = format!("{}: {error:#}", profile.name()).into();
++                    if self.current != Some(index) {
++                        self.select(Some(index), window, cx);
++                    }
++                    self.error = Some(message);
++                    cx.notify();
++                    return;
++                }
++            }
++        }
++        let selected = self
++            .current
++            .and_then(|index| drafts.get(index))
++            .map(|draft| draft.template.label.clone());
++        self.set_saving(true, cx);
++        self.error = None;
++        let task = (self.save)(drafts, selected, window, cx);
++        cx.spawn(async move |this, cx| {
++            let result = task.await;
++            this.update(cx, |this, cx| {
++                this.set_saving(false, cx);
++                match result {
++                    Ok(()) => cx.emit(DismissEvent),
++                    Err(error) => {
++                        this.error =
++                            Some(format!("Could not save run configurations: {error:#}").into());
++                        cx.notify();
++                    }
++                }
++            })
++            .log_err();
++        })
++        .detach();
++        cx.notify();
++    }
++
++    fn set_saving(&mut self, saving: bool, cx: &mut App) {
++        self.saving = saving;
++        if let Some(form) = &self.form {
++            let script = self
++                .current_profile()
++                .and_then(|profile| profile.values.script.as_ref())
++                .is_some();
++            form.set_saving(saving, script, cx);
++        }
++    }
++
++    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        v_flex()
++            .w(px(224.))
++            .max_w(relative(0.4))
++            .h_full()
++            .flex_none()
++            .border_r_1()
++            .border_color(cx.theme().colors().border_variant)
++            .child(
++                v_flex()
++                    .id("configuration-list")
++                    .flex_1()
++                    .min_h_0()
++                    .overflow_y_scroll()
++                    .p_2()
++                    .children(self.profiles.iter().enumerate().map(|(index, profile)| {
++                        let name = if self.current == Some(index) {
++                            self.form
++                                .as_ref()
++                                .map(|form| form.name.read(cx).text(cx))
++                                .filter(|name| !name.trim().is_empty())
++                                .unwrap_or_else(|| "Unnamed Configuration".into())
++                        } else {
++                            profile.name().to_owned()
++                        };
++                        let name: SharedString = name.into();
++                        let tooltip = name.clone();
++                        ListItem::new(("run-configuration", index))
++                            .toggle_state(self.current == Some(index))
++                            .disabled(self.saving)
++                            .child(Label::new(name).truncate())
++                            .tooltip(move |_, cx| Tooltip::simple(tooltip.clone(), cx))
++                            .on_click(cx.listener(move |this, _, window, cx| {
++                                if !this.saving && this.current != Some(index) {
++                                    this.capture(cx);
++                                    this.select(Some(index), window, cx);
++                                }
++                            }))
++                    })),
++            )
++            .child(
++                h_flex()
++                    .flex_wrap()
++                    .gap_1()
++                    .p_2()
++                    .border_t_1()
++                    .border_color(cx.theme().colors().border_variant)
++                    .child(
++                        Button::new("add-configuration", "Add")
++                            .disabled(self.saving)
++                            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
++                    )
++                    .child(
++                        Button::new("duplicate-configuration", "Duplicate")
++                            .disabled(self.saving || self.current.is_none())
++                            .on_click(
++                                cx.listener(|this, _, window, cx| this.duplicate(window, cx)),
++                            ),
++                    )
++                    .child(
++                        Button::new("remove-configuration", "Remove")
++                            .disabled(self.saving || self.current.is_none())
++                            .on_click(cx.listener(|this, _, window, cx| this.remove(window, cx))),
++                    ),
++            )
++    }
++
++    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        let root = v_flex()
++            .id(("run-configuration-form", self.current.unwrap_or_default()))
++            .flex_1()
++            .h_full()
++            .min_w_0();
++        let (Some(form), Some(profile)) = (&self.form, self.current_profile()) else {
++            return root.items_center().justify_center().px_4().child(
++                Label::new("No run configurations. Select Add to create one.").color(Color::Muted),
++            );
++        };
++
++        let script = profile.values.script.as_ref();
++        root.overflow_y_scroll()
++            .gap_3()
++            .p_3()
++            .child(field("Name", None, &form.name, None, cx))
++            .when_some(script, |this, script| {
++                if let Some(editor) = &form.script_path {
++                    this.child(field(
++                        "Script path",
++                        Some(
++                            "Relative to the project root. The new path must use the same runner.",
++                        ),
++                        editor,
++                        None,
++                        cx,
++                    ))
++                } else {
++                    let path: SharedString = script.path.clone().into();
++                    this.child(
++                        v_flex()
++                            .gap_1()
++                            .child(Label::new("Script path (read-only)"))
++                            .child(
++                                div()
++                                    .id("configuration-script-path")
++                                    .child(
++                                        Label::new(path.clone())
++                                            .color(Color::Muted)
++                                            .truncate_middle(),
++                                    )
++                                    .tooltip(move |_, cx| Tooltip::simple(path.clone(), cx)),
++                            ),
++                    )
++                }
++            })
++            .when_some(form.python_interpreter.as_ref(), |this, editor| {
++                this.child(field(
++                    "Python interpreter",
++                    Some("Optional: enter an executable name or path, without arguments."),
++                    editor,
++                    None,
++                    cx,
++                ))
++            })
++            .when(script.is_none(), |this| {
++                this.child(field("Command", None, &form.command, Some(px(46.)), cx))
++            })
++            .child(field(
++                "Working directory",
++                Some("Leave blank to use the project root."),
++                &form.directory,
++                None,
++                cx,
++            ))
++            .child(field(
++                "Arguments",
++                Some(if script.is_some() {
++                    "One literal argument per line. Use json:\"\" for an empty argument."
++                } else {
++                    "One argument per line, in shell syntax. Use json:\"…\" for escaped values."
++                }),
++                &form.arguments,
++                Some(px(74.)),
++                cx,
++            ))
++            .child(field(
++                "Environment",
++                Some("One KEY=VALUE per line. Use KEY=json:\"…\" for escaped values."),
++                &form.environment,
++                Some(px(74.)),
++                cx,
++            ))
++            .when(script.is_some(), |this| {
++                this.child(
++                    Button::new(
++                        "advanced-configuration",
++                        if self.advanced {
++                            "Hide Advanced"
++                        } else {
++                            "Show Advanced"
++                        },
++                    )
++                    .on_click(cx.listener(|this, _, _, cx| {
++                        this.advanced = !this.advanced;
++                        cx.notify();
++                    })),
++                )
++                .when(self.advanced, |this| {
++                    this.child(field(
++                        "Command",
++                        Some("Generated by Run File (read-only)."),
++                        &form.command,
++                        Some(px(120.)),
++                        cx,
++                    ))
++                })
++            })
++    }
++}
++
++impl Render for RunConfigurationsEditor {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let viewport = window.viewport_size();
++        let width = (viewport.width - px(32.)).min(px(840.)).max(px(0.));
++        let height = (viewport.height - px(112.)).min(px(620.)).max(px(0.));
++        let footer = ModalFooter::new().end_slot(
++            h_flex()
++                .gap_2()
++                .child(
++                    Button::new("cancel-configurations", "Cancel")
++                        .disabled(self.saving)
++                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
++                )
++                .child(
++                    Button::new(
++                        "save-configurations",
++                        if self.saving { "Saving…" } else { "Save" },
++                    )
++                    .style(ButtonStyle::Filled)
++                    .disabled(self.saving)
++                    .on_click(cx.listener(|this, _, window, cx| this.start_save(window, cx))),
++                ),
++        );
++        v_flex()
++            .track_focus(&self.focus_handle)
++            .key_context("RunConfigurationsEditor")
++            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.cancel(cx)))
++            .w(width)
++            .h(height)
++            .elevation_3(cx)
++            .bg(cx.theme().colors().elevated_surface_background)
++            .border_1()
++            .border_color(cx.theme().colors().border)
++            .rounded_lg()
++            .overflow_hidden()
++            // ui::Modal lets its body grow past the dialog, hiding the footer
++            // behind long forms, so the body is constrained here instead.
++            .child(ModalHeader::new().headline("Run Configurations"))
++            .child(
++                h_flex()
++                    .flex_1()
++                    .min_h_0()
++                    .overflow_hidden()
++                    .items_start()
++                    .child(self.render_list(cx))
++                    .child(self.render_form(cx)),
++            )
++            .when_some(self.error.clone(), |this, error| {
++                this.child(
++                    div()
++                        .id("configuration-error")
++                        .flex_none()
++                        .max_h(px(84.))
++                        .overflow_y_scroll()
++                        .px_3()
++                        .py_1()
++                        .child(Label::new(error).color(Color::Error)),
++                )
++            })
++            .child(div().flex_none().child(footer))
++    }
++}
++
++impl EventEmitter<DismissEvent> for RunConfigurationsEditor {}
++
++impl Focusable for RunConfigurationsEditor {
++    fn focus_handle(&self, cx: &App) -> FocusHandle {
++        self.form.as_ref().map_or_else(
++            || self.focus_handle.clone(),
++            |form| form.name.read(cx).focus_handle(cx),
++        )
++    }
++}
++
++impl ModalView for RunConfigurationsEditor {
++    fn on_before_dismiss(&mut self, _: &mut Window, _: &mut Context<Self>) -> DismissDecision {
++        if self.saving {
++            DismissDecision::Pending
++        } else {
++            DismissDecision::Dismiss(true)
++        }
++    }
++}
++
++fn field(
++    label: &'static str,
++    hint: Option<&'static str>,
++    editor: &Entity<Editor>,
++    height: Option<Pixels>,
++    cx: &App,
++) -> impl IntoElement {
++    v_flex()
++        .flex_none()
++        .gap_1()
++        .child(Label::new(label))
++        .when_some(hint, |this, hint| {
++            this.child(Label::new(hint).size(LabelSize::Small).color(Color::Muted))
++        })
++        .child(
++            div()
++                .w_full()
++                .min_w_0()
++                .overflow_hidden()
++                .bg(cx.theme().colors().editor_background)
++                .border_1()
++                .border_color(cx.theme().colors().border_variant)
++                .rounded_md()
++                .px_2()
++                .py_1()
++                .when_some(height, |this, height| this.h(height))
++                .child(editor.clone()),
++        )
++}
++
++fn generated_script(path: &str) -> Option<TaskTemplate> {
++    if path.contains(['\n', '\r', '\0']) {
++        return None;
++    }
++    let path = RelPath::from_unix_str(path).ok()?;
++    project::run_profile::run_profile(path.as_std_path())
++}
++
++fn is_managed_variable(key: &str, script: Option<&ScriptFields>) -> bool {
++    script.is_some_and(|script| {
++        matches!(key, SCRIPT_PATH | SCRIPT_ROOT)
++            || (key == PYTHON_INTERPRETER && script.python_interpreter.is_some())
++    })
++}
++
++fn encode_line(value: &str) -> String {
++    if value.starts_with("json:") || value.contains(['\n', '\r']) {
++        // JSON strings keep otherwise unrepresentable values on one physical line.
++        format!("json:{}", serde_json::Value::String(value.into()))
++    } else {
++        value.into()
++    }
++}
++
++fn decode_line(line: &str) -> Result<String> {
++    let value: String = if let Some(json) = line.strip_prefix("json:") {
++        serde_json::from_str(json).context("Expected a JSON string after json:")?
++    } else {
++        line.into()
++    };
++    ensure!(!value.contains('\0'), "NUL characters are not supported");
++    Ok(value)
++}
++
++fn parse_environment(text: &str, script: Option<&ScriptFields>) -> Result<HashMap<String, String>> {
++    let mut environment = HashMap::default();
++    for (index, line) in text.lines().enumerate() {
++        if line.trim().is_empty() {
++            continue;
++        }
++        let line_number = index + 1;
++        let (key, value) = line
++            .split_once('=')
++            .with_context(|| format!("Environment, line {line_number}: expected KEY=VALUE"))?;
++        ensure!(
++            !key.is_empty()
++                && !key
++                    .chars()
++                    .any(|character| character.is_whitespace() || character.is_control()),
++            "Environment, line {line_number}: enter a valid key"
++        );
++        ensure!(
++            !is_managed_variable(key, script),
++            "Environment, line {line_number}: {key} is managed by the run configuration fields"
++        );
++        let value =
++            decode_line(value).with_context(|| format!("Environment, line {line_number}"))?;
++        ensure!(
++            environment.insert(key.to_owned(), value).is_none(),
++            "Environment, line {line_number}: duplicate key {key}"
++        );
++    }
++    Ok(environment)
++}
++
++#[cfg(test)]
++mod tests {
++    use gpui::{TestAppContext, VisualTestContext};
++    use serde_json::json;
++    use workspace::Workspace;
++    use zed_actions::EditProjectRunConfigurations;
++
++    use super::*;
++    use crate::{
++        run_configuration_settings::parse_run_configurations,
++        tests::{
++            init_run_configuration_test, project_run_configurations, project_tasks_json,
++            record_run_configuration_selections,
++        },
++    };
++
++    fn open_editor(
++        workspace: &Entity<Workspace>,
++        worktree: project::WorktreeId,
++        selected: Option<&str>,
++        cx: &mut VisualTestContext,
++    ) -> Entity<RunConfigurationsEditor> {
++        cx.dispatch_action(EditProjectRunConfigurations {
++            worktree: worktree.to_usize(),
++            selected: selected.map(str::to_string),
++        });
++        cx.run_until_parked();
++        workspace
++            .read_with(cx, |workspace, cx| workspace.active_modal(cx))
++            .expect("Run Configurations is open")
++    }
++
++    fn is_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
++        workspace.read_with(cx, |workspace, cx| {
++            workspace
++                .active_modal::<RunConfigurationsEditor>(cx)
++                .is_some()
++        })
++    }
++
++    fn save(editor: &Entity<RunConfigurationsEditor>, cx: &mut VisualTestContext) {
++        editor.update_in(cx, |editor, window, cx| {
++            editor.start_save(window, cx);
++            assert_eq!(editor.error, None);
++        });
++        cx.run_until_parked();
++        editor.read_with(cx, |editor, _| {
++            assert_eq!(editor.error, None);
++            assert!(!editor.saving);
++        });
++    }
++
++    fn set_text(editor: &Entity<Editor>, text: &str, window: &mut Window, cx: &mut App) {
++        editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
++    }
++
++    fn form_text(
++        editor: &Entity<RunConfigurationsEditor>,
++        field: impl Fn(&Form) -> &Entity<Editor>,
++        cx: &mut VisualTestContext,
++    ) -> String {
++        editor.read_with(cx, |editor, cx| {
++            field(editor.form.as_ref().expect("a configuration is selected"))
++                .read(cx)
++                .text(cx)
++        })
++    }
++
++    fn select(editor: &Entity<RunConfigurationsEditor>, name: &str, cx: &mut VisualTestContext) {
++        editor.update_in(cx, |editor, window, cx| {
++            let index = editor
++                .profiles
++                .iter()
++                .position(|profile| profile.values.name == name)
++                .expect("configuration exists");
++            editor.capture(cx);
++            editor.select(Some(index), window, cx);
++        });
++    }
++
++    fn tasks_json(command: &str) -> String {
++        format!(
++            r#"// header comment
++[
++  // generated profile
++  {{
++    "label": "Run File: src/script.py",
++    "command": {command},
++    "env": {{"RUN_FILE_ROOT": "$ZED_WORKTREE_ROOT", "RUN_FILE_RELATIVE": "src/script.py"}},
++    "cwd": "$ZED_WORKTREE_ROOT", // project root
++    "show_summary": true,
++    "unknown_field": {{"keep": true}}
++  }},
++  {{"label": "Build", "command": "make", "custom": 1}} /* build */,
++  {{"label": "Lint", "command": "ruff", "args": ["check"]}}
++]
++"#
++        )
++    }
++
++    async fn init(
++        cx: &mut TestAppContext,
++    ) -> (
++        std::sync::Arc<project::FakeFs>,
++        Entity<Workspace>,
++        project::WorktreeId,
++        String,
++        &mut VisualTestContext,
++    ) {
++        let generated =
++            project::run_profile::run_profile(Path::new("src/script.py")).expect("Python profile");
++        let command = serde_json::to_string(&generated.command).expect("serialize command");
++        let original = tasks_json(&command);
++        let (fs, workspace, worktree, cx) = init_run_configuration_test(
++            cx,
++            json!({
++                ".zed": { "tasks.json": original.clone() },
++                "src": { "script.py": "" },
++            }),
++        )
++        .await;
++        (fs, workspace, worktree, original, cx)
++    }
++
++    #[gpui::test]
++    async fn test_unchanged_save_keeps_file_and_project_root_directory(cx: &mut TestAppContext) {
++        let (fs, workspace, worktree, original, cx) = init(cx).await;
++        let editor = open_editor(&workspace, worktree, Some("Run File: src/script.py"), cx);
++        assert_eq!(
++            form_text(&editor, |form| &form.directory, cx),
++            "",
++            "$ZED_WORKTREE_ROOT is shown as the default (empty) working directory"
++        );
++        assert!(editor.read_with(cx, |editor, _| {
++            editor
++                .form
++                .as_ref()
++                .is_some_and(|form| form.python_interpreter.is_some())
++        }));
++
++        save(&editor, cx);
++        assert!(!is_open(&workspace, cx));
++        assert_eq!(project_tasks_json(&fs), original);
++
++        // Editing another field keeps the stored project root as written.
++        let editor = open_editor(&workspace, worktree, Some("Run File: src/script.py"), cx);
++        editor.update_in(cx, |editor, window, cx| {
++            let form = editor.form.as_ref().expect("selected");
++            set_text(&form.name, "Script", window, cx);
++        });
++        save(&editor, cx);
++        let renamed = project_tasks_json(&fs);
++        assert!(
++            renamed.contains(r#""cwd": "$ZED_WORKTREE_ROOT", // project root"#),
++            "{renamed}"
++        );
++        assert_eq!(
++            renamed,
++            original.replace("Run File: src/script.py", "Script")
++        );
++
++        let editor = open_editor(&workspace, worktree, Some("Script"), cx);
++        editor.update_in(cx, |editor, window, cx| {
++            let form = editor.form.as_ref().expect("selected");
++            set_text(&form.directory, "examples", window, cx);
++        });
++        save(&editor, cx);
++        let configurations = parse_run_configurations(&project_tasks_json(&fs)).expect("valid");
++        assert_eq!(configurations[0].template.cwd.as_deref(), Some("examples"));
++    }
++
++    #[gpui::test]
++    async fn test_edit_add_duplicate_remove_keep_comments_and_unknown_fields(
++        cx: &mut TestAppContext,
++    ) {
++        let (fs, workspace, worktree, _, cx) = init(cx).await;
++        let (selections, _subscription) = record_run_configuration_selections(&workspace, cx);
++        let editor = open_editor(&workspace, worktree, Some("Run File: src/script.py"), cx);
++
++        editor.update_in(cx, |editor, window, cx| {
++            assert_eq!(editor.profiles.len(), 3);
++            let form = editor.form.as_ref().expect("selected");
++            set_text(&form.name, "Script", window, cx);
++            set_text(
++                &form.arguments,
++                "with space\n$(touch x)\njson:\"\"",
++                window,
++                cx,
++            );
++            set_text(&form.environment, "MODE=debug", window, cx);
++            let interpreter = form.python_interpreter.as_ref().expect("Python field");
++            set_text(interpreter, "/opt/py $x/bin/python", window, cx);
++            editor.add(window, cx);
++        });
++        editor.update_in(cx, |editor, window, cx| {
++            let form = editor.form.as_ref().expect("new configuration");
++            assert_eq!(form.name.read(cx).text(cx), "New Configuration");
++            set_text(&form.command, "echo hi", window, cx);
++        });
++        select(&editor, "Build", cx);
++        editor.update_in(cx, |editor, window, cx| editor.duplicate(window, cx));
++        assert_eq!(form_text(&editor, |form| &form.name, cx), "Build Copy");
++        select(&editor, "Lint", cx);
++        editor.update_in(cx, |editor, window, cx| editor.remove(window, cx));
++        assert_eq!(
++            form_text(&editor, |form| &form.name, cx),
++            "New Configuration"
++        );
++        save(&editor, cx);
++        assert!(!is_open(&workspace, cx));
++
++        let saved = project_tasks_json(&fs);
++        for kept in [
++            "// header comment",
++            "// generated profile",
++            r#""cwd": "$ZED_WORKTREE_ROOT", // project root"#,
++            r#""unknown_field": {"keep": true}"#,
++            r#"{"label": "Build", "command": "make", "custom": 1} /* build */"#,
++        ] {
++            assert!(saved.contains(kept), "{kept:?} missing from {saved}");
++        }
++        assert!(!saved.contains("ruff"), "{saved}");
++
++        let configurations = parse_run_configurations(&saved).expect("valid tasks.json");
++        let labels = configurations
++            .iter()
++            .map(|configuration| configuration.template.label.as_str())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            labels,
++            ["Script", "Build", "New Configuration", "Build Copy"]
++        );
++        let script = &configurations[0].template;
++        assert_eq!(script.args, ["with space", "$(touch x)", ""]);
++        assert_eq!(script.env["MODE"], "debug");
++        assert_eq!(script.env["RUN_FILE_RELATIVE"], "src/script.py");
++        assert_eq!(script.env["RUN_FILE_ROOT"], "$ZED_WORKTREE_ROOT");
++        assert_eq!(script.env["RUN_FILE_PYTHON"], "/opt/py $$x/bin/python");
++        assert_eq!(script.cwd.as_deref(), Some("$ZED_WORKTREE_ROOT"));
++        assert_eq!(configurations[2].template.command, "echo hi");
++        assert_eq!(configurations[3].template.command, "make");
++
++        assert_eq!(
++            *selections.borrow(),
++            [(worktree, "New Configuration".to_string())]
++        );
++        assert_eq!(
++            project_run_configurations(&workspace, worktree, cx),
++            ["Build", "Build Copy", "New Configuration", "Script"]
++        );
++    }
++}
+diff --git a/crates/tasks_ui/src/run_configuration_settings.rs b/crates/tasks_ui/src/run_configuration_settings.rs
+new file mode 100644
+index 0000000..971af47
+--- /dev/null
++++ b/crates/tasks_ui/src/run_configuration_settings.rs
+@@ -0,0 +1,737 @@
++use anyhow::{Context as _, Result, bail, ensure};
++use serde_json::{Map, Value};
++use std::{
++    collections::{HashMap, HashSet},
++    ops::Range,
++};
++use task::TaskTemplate;
++use tree_sitter::{Node, Parser, Tree};
++
++#[derive(Clone)]
++pub(super) struct RunConfigurationDraft {
++    pub original_index: Option<usize>,
++    pub template: TaskTemplate,
++}
++
++type TextEdit = (Range<usize>, String);
++
++pub(super) fn parse_run_configurations(text: &str) -> Result<Vec<RunConfigurationDraft>> {
++    Ok(Configurations::parse(text)?
++        .templates
++        .into_iter()
++        .enumerate()
++        .filter_map(|(index, template)| {
++            Some(RunConfigurationDraft {
++                original_index: Some(index),
++                template: template?,
++            })
++        })
++        .collect())
++}
++
++pub(super) fn edit_run_configurations(
++    text: &str,
++    drafts: &[RunConfigurationDraft],
++) -> Result<Vec<TextEdit>> {
++    let source = Configurations::parse(text)?;
++    let by_index = validate_drafts(&source, drafts)?;
++    let additions = drafts
++        .iter()
++        .filter(|draft| draft.original_index.is_none())
++        .map(|draft| new_task_value(&draft.template))
++        .collect::<Result<Vec<_>>>()?;
++
++    let Some(array) = source.array() else {
++        if additions.is_empty() {
++            return Ok(Vec::new());
++        }
++        let newline = newline(text);
++        let mut insertion = String::new();
++        // A comment-only file can end in a line comment with no newline.
++        if !text.is_empty() && !text.ends_with('\n') {
++            insertion.push_str(newline);
++        }
++        insertion.push_str(&pretty(&Value::Array(additions), "", "  ", newline)?);
++        insertion.push_str(newline);
++        return Ok(vec![(text.len()..text.len(), insertion)]);
++    };
++
++    let members = members(array, text)?;
++    ensure!(
++        members.len() == source.templates.len(),
++        "Couldn't locate all entries in tasks.json"
++    );
++
++    let mut edits = Vec::new();
++    let mut keep = vec![true; members.len()];
++    for (index, (member, original)) in members.iter().zip(&source.templates).enumerate() {
++        let Some(original) = original else {
++            continue;
++        };
++        if let Some(updated) = by_index.get(&index) {
++            if *updated != original {
++                edit_value(
++                    text,
++                    member.node,
++                    &task_value(original)?,
++                    &task_value(updated)?,
++                    &mut edits,
++                )?;
++            }
++        } else {
++            keep[index] = false;
++        }
++    }
++    edit_members(
++        text,
++        array,
++        &members,
++        &keep,
++        &additions
++            .into_iter()
++            .map(|value| (None, value))
++            .collect::<Vec<_>>(),
++        &mut edits,
++    )?;
++    edits.sort_by_key(|(range, _)| (range.start, range.end));
++    Ok(edits)
++}
++
++struct Configurations {
++    tree: Tree,
++    values: Vec<Value>,
++    templates: Vec<Option<TaskTemplate>>,
++}
++
++impl Configurations {
++    fn parse(text: &str) -> Result<Self> {
++        let mut parser = Parser::new();
++        parser.set_language(&tree_sitter_json::LANGUAGE.into())?;
++        let tree = parser
++            .parse(text, None)
++            .context("Couldn't parse tasks.json")?;
++        let values = {
++            let root = tree.root_node();
++            let mut cursor = root.walk();
++            let mut roots = root
++                .named_children(&mut cursor)
++                .filter(|child| child.kind() != "comment");
++            match roots.next() {
++                Some(node) if node.kind() == "array" && roots.next().is_none() => {
++                    settings::parse_json_with_comments::<Vec<Value>>(text)
++                        .context("tasks.json must contain a valid JSON array")?
++                }
++                None if !root.has_error() => Vec::new(),
++                _ => bail!("tasks.json must contain a valid JSON array"),
++            }
++        };
++        let templates = values
++            .iter()
++            .map(|value| serde_json::from_value(value.clone()).ok())
++            .collect();
++        Ok(Self {
++            tree,
++            values,
++            templates,
++        })
++    }
++
++    fn array(&self) -> Option<Node<'_>> {
++        let root = self.tree.root_node();
++        let mut cursor = root.walk();
++        root.named_children(&mut cursor)
++            .find(|child| child.kind() == "array")
++    }
++}
++
++fn validate_drafts<'a>(
++    source: &Configurations,
++    drafts: &'a [RunConfigurationDraft],
++) -> Result<HashMap<usize, &'a TaskTemplate>> {
++    let mut by_index = HashMap::new();
++    let mut labels = HashMap::new();
++    for (value, template) in source.values.iter().zip(&source.templates) {
++        if template.is_none()
++            && let Some(label) = value.get("label").and_then(Value::as_str)
++        {
++            *labels.entry(label).or_insert(0) += 1;
++        }
++    }
++    for draft in drafts {
++        *labels.entry(draft.template.label.as_str()).or_insert(0) += 1;
++    }
++
++    for draft in drafts {
++        let template = &draft.template;
++        let original = match draft.original_index {
++            Some(index) => {
++                let original = source
++                    .templates
++                    .get(index)
++                    .and_then(Option::as_ref)
++                    .context("A run configuration no longer matches tasks.json")?;
++                ensure!(
++                    by_index.insert(index, template).is_none(),
++                    "A run configuration references the same tasks.json entry twice"
++                );
++                Some(original)
++            }
++            None => None,
++        };
++
++        if original.is_none_or(|original| original.label != template.label) {
++            ensure!(!template.label.trim().is_empty(), "Enter a label");
++            ensure!(
++                labels.get(template.label.as_str()) == Some(&1),
++                "The label '{}' is already in use",
++                template.label
++            );
++        }
++        if original.is_none_or(|original| original.command != template.command) {
++            ensure!(!template.command.trim().is_empty(), "Enter a command");
++            ensure!(!template.command.contains('\0'), "The command contains NUL");
++        }
++        if original.is_none_or(|original| original.args != template.args) {
++            ensure!(
++                template
++                    .args
++                    .iter()
++                    .all(|argument| !argument.contains('\0')),
++                "Arguments cannot contain NUL"
++            );
++        }
++        if original.is_none_or(|original| original.env != template.env) {
++            ensure!(
++                template.env.iter().all(|(key, value)| !key.is_empty()
++                    && !key.contains(['=', '\0'])
++                    && !value.contains('\0')),
++                "Environment variables need non-empty names without '=' or NUL, and values without NUL"
++            );
++        }
++        if original.is_none_or(|original| original != template) {
++            let _: TaskTemplate = serde_json::from_value(task_value(template)?)
++                .context("Invalid run configuration")?;
++        }
++    }
++    Ok(by_index)
++}
++
++fn task_value(template: &TaskTemplate) -> Result<Value> {
++    let mut value = serde_json::to_value(template)?;
++    if let Some(hooks) = value.get_mut("hooks").and_then(Value::as_array_mut) {
++        hooks.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
++    }
++    Ok(value)
++}
++
++fn new_task_value(template: &TaskTemplate) -> Result<Value> {
++    // TaskTemplate's Rust default is not its default when loaded from tasks.json.
++    let defaults: TaskTemplate = serde_json::from_value(serde_json::json!({
++        "label": "",
++        "command": "",
++    }))?;
++    let defaults = task_value(&defaults)?;
++    let mut value = task_value(template)?;
++    value
++        .as_object_mut()
++        .context("Expected a run configuration object")?
++        .retain(|key, value| {
++            matches!(key.as_str(), "label" | "command") || defaults.get(key) != Some(&*value)
++        });
++    Ok(value)
++}
++
++struct Member<'tree> {
++    node: Node<'tree>,
++    comma: Option<Range<usize>>,
++}
++
++fn members<'tree>(container: Node<'tree>, text: &str) -> Result<Vec<Member<'tree>>> {
++    let mut cursor = container.walk();
++    let mut members: Vec<Member<'_>> = Vec::new();
++    for child in container.children(&mut cursor) {
++        let kind = child.kind();
++        if matches!(kind, "[" | "]" | "{" | "}" | "comment") {
++            continue;
++        }
++        // The lenient parser already validated this document. The JSON
++        // grammar can recover from a trailing comma with an ERROR node or
++        // a regular comma followed by an inserted (missing) value.
++        if child.is_missing() && members.last().is_some_and(|last| last.comma.is_some()) {
++            continue;
++        }
++        if kind == "," || (child.is_error() && &text[child.byte_range()] == ",") {
++            let last = members.last_mut().context("Unexpected JSON comma")?;
++            ensure!(last.comma.is_none(), "Unexpected second JSON comma");
++            last.comma = Some(child.byte_range());
++        } else {
++            let valid_kind = if container.kind() == "object" {
++                kind == "pair"
++            } else {
++                matches!(
++                    kind,
++                    "array" | "object" | "string" | "number" | "true" | "false" | "null"
++                )
++            };
++            ensure!(
++                valid_kind
++                    && !child.is_missing()
++                    && members.last().is_none_or(|last| last.comma.is_some()),
++                "Couldn't locate the JSON value to edit"
++            );
++            members.push(Member {
++                node: child,
++                comma: None,
++            });
++        }
++    }
++    Ok(members)
++}
++
++fn edit_value(
++    text: &str,
++    node: Node<'_>,
++    before: &Value,
++    after: &Value,
++    edits: &mut Vec<TextEdit>,
++) -> Result<()> {
++    if before == after {
++        return Ok(());
++    }
++    match (node.kind(), before, after) {
++        ("object", Value::Object(before), Value::Object(after)) => {
++            edit_object(text, node, before, after, edits)
++        }
++        ("array", Value::Array(before), Value::Array(after)) => {
++            let members = members(node, text)?;
++            ensure!(
++                members.len() == before.len(),
++                "Couldn't locate all JSON array entries"
++            );
++            // Keep an unchanged suffix in place, including the comments around it.
++            let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
++            let suffix = before[prefix..]
++                .iter()
++                .rev()
++                .zip(after[prefix..].iter().rev())
++                .take_while(|(a, b)| a == b)
++                .count();
++            let before_end = before.len() - suffix;
++            let after_end = after.len() - suffix;
++            let common_end = before_end.min(after_end);
++            for index in prefix..common_end {
++                edit_value(
++                    text,
++                    members[index].node,
++                    &before[index],
++                    &after[index],
++                    edits,
++                )?;
++            }
++            let mut keep = vec![true; members.len()];
++            keep[common_end..before_end].fill(false);
++            let additions = after[common_end..after_end]
++                .iter()
++                .cloned()
++                .map(|value| (None, value))
++                .collect::<Vec<_>>();
++            if !additions.is_empty() && suffix > 0 {
++                let position = members[before_end].node.start_byte();
++                let mut insertion = String::new();
++                let separator = if let Some(indent) = line_indent(text, position) {
++                    format!(",{}{indent}", newline(text))
++                } else {
++                    ", ".to_owned()
++                };
++                for (_, value) in additions {
++                    insertion.push_str(&serde_json::to_string(&value)?);
++                    insertion.push_str(&separator);
++                }
++                edits.push((position..position, insertion));
++                edit_members(text, node, &members, &keep, &[], edits)
++            } else {
++                edit_members(text, node, &members, &keep, &additions, edits)
++            }
++        }
++        _ => {
++            // Any comments inside a replaced value are left to the container
++            // cases above; unrelated keys and surrounding trivia never change.
++            let replacement = serde_json::to_string(after)?;
++            edits.push((node.byte_range(), replacement));
++            Ok(())
++        }
++    }
++}
++
++fn edit_object(
++    text: &str,
++    node: Node<'_>,
++    before: &Map<String, Value>,
++    after: &Map<String, Value>,
++    edits: &mut Vec<TextEdit>,
++) -> Result<()> {
++    let members = members(node, text)?;
++    let mut keys = Vec::with_capacity(members.len());
++    let mut last_occurrence = HashMap::new();
++    for (index, member) in members.iter().enumerate() {
++        let key = member
++            .node
++            .child_by_field_name("key")
++            .context("Couldn't locate the JSON key to edit")?;
++        let key = serde_json::from_str::<String>(&text[key.byte_range()])?;
++        last_occurrence.insert(key.clone(), index);
++        keys.push(key);
++    }
++    let mut keep = vec![true; members.len()];
++    let mut additions = Vec::new();
++    // serde_json uses the last occurrence of a duplicate key. Update that
++    // occurrence only, but remove all of them when deleting the key.
++    let mut removed = HashSet::new();
++    for (key, old_value) in before {
++        if !after.contains_key(key) {
++            removed.insert(key.as_str());
++        } else if let Some(new_value) = after.get(key).filter(|value| *value != old_value) {
++            if let Some(&index) = last_occurrence.get(key) {
++                let value = members[index]
++                    .node
++                    .child_by_field_name("value")
++                    .context("Couldn't locate the JSON value to edit")?;
++                edit_value(text, value, old_value, new_value, edits)?;
++            } else {
++                additions.push((Some(key.as_str()), new_value.clone()));
++            }
++        }
++    }
++    for (key, value) in after {
++        if !before.contains_key(key) {
++            if let Some(&index) = last_occurrence.get(key) {
++                let value_node = members[index]
++                    .node
++                    .child_by_field_name("value")
++                    .context("Couldn't locate the JSON value to edit")?;
++                edit_value(text, value_node, &Value::Null, value, edits)?;
++            } else {
++                additions.push((Some(key.as_str()), value.clone()));
++            }
++        }
++    }
++    for (index, key) in keys.iter().enumerate() {
++        keep[index] = !removed.contains(key.as_str());
++    }
++    edit_members(text, node, &members, &keep, &additions, edits)
++}
++
++fn edit_members(
++    text: &str,
++    container: Node<'_>,
++    members: &[Member<'_>],
++    keep: &[bool],
++    additions: &[(Option<&str>, Value)],
++    edits: &mut Vec<TextEdit>,
++) -> Result<()> {
++    let last_kept = keep.iter().rposition(|&kept| kept);
++    let trailing_comma = members.last().is_some_and(|member| member.comma.is_some());
++    let mut separator_to_insert = None;
++
++    for (index, member) in members.iter().enumerate() {
++        let keep_comma =
++            keep[index] && (last_kept != Some(index) || !additions.is_empty() || trailing_comma);
++        let mut removal = (!keep[index]).then(|| member.node.byte_range());
++        if let Some(comma) = &member.comma {
++            if !keep_comma {
++                if let Some(range) = &mut removal
++                    && text[range.end..comma.start].trim().is_empty()
++                {
++                    range.end = comma.end;
++                } else {
++                    edits.push((comma.clone(), String::new()));
++                }
++            }
++        } else if keep_comma {
++            separator_to_insert = Some(member.node.end_byte());
++        }
++        if let Some(mut range) = removal {
++            if let Some(indent) = line_indent(text, range.start)
++                && let Some(line_end) = text[range.end..].find('\n')
++                && text[range.end..range.end + line_end].trim().is_empty()
++            {
++                range.start -= indent.len();
++                range.end += line_end + 1;
++            }
++            edits.push((range, String::new()));
++        }
++    }
++
++    if additions.is_empty() {
++        return Ok(());
++    }
++
++    let close = container.end_byte() - 1;
++    let newline = newline(text);
++    let close_indent = line_indent(text, close);
++    let member_indent = members
++        .iter()
++        .find_map(|member| line_indent(text, member.node.start_byte()));
++    let base_indent = close_indent.unwrap_or_default();
++    let fallback_indent = format!("{base_indent}  ");
++    let indent = member_indent.unwrap_or(&fallback_indent);
++    let unit = indent
++        .strip_prefix(base_indent)
++        .filter(|unit| !unit.is_empty())
++        .unwrap_or("  ");
++    let position = close_indent.map_or(close, |indent| close - indent.len());
++    let mut insertion = String::new();
++    if let Some(separator_position) = separator_to_insert {
++        if separator_position == position {
++            insertion.push(',');
++        } else {
++            edits.push((separator_position..separator_position, ",".to_owned()));
++        }
++    }
++    if close_indent.is_none()
++        && last_kept.is_some()
++        && !text[..position].ends_with(char::is_whitespace)
++    {
++        insertion.push(' ');
++    }
++    for (index, (key, value)) in additions.iter().enumerate() {
++        if close_indent.is_some() {
++            insertion.push_str(indent);
++        }
++        if let Some(key) = key {
++            insertion.push_str(&serde_json::to_string(key)?);
++            insertion.push_str(": ");
++        }
++        if close_indent.is_some() {
++            insertion.push_str(&pretty(value, indent, unit, newline)?);
++        } else {
++            insertion.push_str(&serde_json::to_string(value)?);
++        }
++        if index + 1 < additions.len() || trailing_comma {
++            insertion.push(',');
++        }
++        if close_indent.is_some() {
++            insertion.push_str(newline);
++        } else if index + 1 < additions.len() {
++            insertion.push(' ');
++        }
++    }
++    edits.push((position..position, insertion));
++    Ok(())
++}
++
++fn line_indent(text: &str, position: usize) -> Option<&str> {
++    let line = text[..position].rsplit('\n').next()?;
++    line.bytes()
++        .all(|byte| matches!(byte, b' ' | b'\t'))
++        .then_some(line)
++}
++
++fn newline(text: &str) -> &'static str {
++    if text
++        .split_once('\n')
++        .is_some_and(|(line, _)| line.ends_with('\r'))
++    {
++        "\r\n"
++    } else {
++        "\n"
++    }
++}
++
++fn pretty(value: &Value, indent: &str, unit: &str, newline: &str) -> Result<String> {
++    let mut output = String::new();
++    for (index, line) in serde_json::to_string_pretty(value)?.lines().enumerate() {
++        if index > 0 {
++            output.push_str(newline);
++            output.push_str(indent);
++        }
++        let content = line.trim_start_matches(' ');
++        output.push_str(&unit.repeat((line.len() - content.len()) / 2));
++        output.push_str(content);
++    }
++    Ok(output)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn edited(text: &str, drafts: &[RunConfigurationDraft]) -> Result<String> {
++        let edits = edit_run_configurations(text, drafts)?;
++        assert!(
++            edits
++                .windows(2)
++                .all(|pair| pair[0].0.end <= pair[1].0.start)
++        );
++        let mut result = text.to_owned();
++        for (range, replacement) in edits.into_iter().rev() {
++            result.replace_range(range, &replacement);
++        }
++        Ok(result)
++    }
++
++    #[test]
++    fn untouched_jsonc_round_trips_without_edits() -> Result<()> {
++        let text = r#"
++// header
++[
++    {"label": "Build", "command": "make", "custom": {"test": "🦀",},},
++    {"label": 2, "command": "make"},
++    42,
++    // labels may already be duplicated in the file
++    {"label": "Build", "command": "cargo", "args": ["build",],},
++] // footer
++"#;
++        let drafts = parse_run_configurations(text)?;
++        assert_eq!(
++            drafts
++                .iter()
++                .map(|draft| draft.original_index)
++                .collect::<Vec<_>>(),
++            [Some(0), Some(3)]
++        );
++        assert!(edit_run_configurations(text, &drafts)?.is_empty());
++        Ok(())
++    }
++
++    #[test]
++    fn rename_edit_remove_and_duplicate_with_comments() -> Result<()> {
++        let text = r#"
++[
++  // invalid task, but valid JSON
++  {"command": 123, "unknown": "preserve me"},
++  {
++    // comment on the label
++    "la\u0062el": "First", /* next field */
++    "command": "cargo",
++    "args": ["test", /* keep before suffix */ "--locked",],
++    "env": {
++      "RUST_LOG": /* keep before value */ "info",
++      // custom env comment
++      "KEEP": "yes",
++    },
++    "unknown": [1, /* keep unknown */ 2,],
++  },
++  {"label": "Remove", "command": "false"} /* keep outside object */,
++]
++"#;
++        let mut drafts = parse_run_configurations(text)?;
++        drafts[0].template.label = "Renamed".into();
++        drafts[0].template.command = "just".into();
++        drafts[0].template.args.insert(1, "integration".into());
++        drafts[0]
++            .template
++            .env
++            .insert("RUST_LOG".into(), "debug".into());
++        drafts[0].template.env.insert("EXTRA".into(), "1".into());
++        drafts[0].template.env.remove("KEEP");
++        drafts[0].template.cwd = Some("examples".into());
++        let mut duplicate = drafts[0].clone();
++        duplicate.original_index = None;
++        duplicate.template.label = "Duplicate".into();
++        drafts.pop();
++        drafts.push(duplicate);
++
++        let result = edited(text, &drafts)?;
++        for untouched in [
++            r#"{"command": 123, "unknown": "preserve me"}"#,
++            "// comment on the label",
++            r#""la\u0062el": "Renamed", /* next field */"#,
++            r#""args": ["test", /* keep before suffix */ "integration", "--locked",]"#,
++            r#""RUST_LOG": /* keep before value */ "debug","#,
++            "// custom env comment",
++            r#""unknown": [1, /* keep unknown */ 2,],"#,
++            "/* keep outside object */",
++        ] {
++            assert!(
++                result.contains(untouched),
++                "{untouched:?} missing from {result}"
++            );
++        }
++        assert!(!result.contains("\"Remove\""));
++        let parsed = parse_run_configurations(&result)?;
++        assert_eq!(parsed.len(), 2);
++        assert_eq!(parsed[0].original_index, Some(1));
++        assert_eq!(parsed[0].template, drafts[0].template);
++        assert_eq!(parsed[1].template, drafts[1].template);
++        Ok(())
++    }
++
++    #[test]
++    fn remove_entries_without_removing_neighboring_comments() -> Result<()> {
++        let text = r#"[
++  {"label":"a","command":"a"}, /* one */
++  17, /* two */
++  {"label":"b","command":"b"} /* three */,
++  {"label":"c","command":"c"}
++]"#;
++        let mut drafts = parse_run_configurations(text)?;
++        drafts.retain(|draft| draft.template.label == "b");
++        let result = edited(text, &drafts)?;
++        assert!(result.contains("/* one */"));
++        assert!(result.contains("/* two */"));
++        assert!(result.contains("/* three */"));
++        assert_eq!(parse_run_configurations(&result)?[0].template.label, "b");
++
++        let result = edited(&result, &[])?;
++        assert!(parse_run_configurations(&result)?.is_empty());
++        assert!(result.contains("17"));
++        Ok(())
++    }
++
++    #[test]
++    fn append_to_missing_empty_inline_and_trailing_comma_arrays() -> Result<()> {
++        let mut draft = parse_run_configurations(r#"[{"label":"Build","command":"make"}]"#)?
++            .pop()
++            .context("expected a task")?;
++        draft.original_index = None;
++        for empty in ["", "  ", "// only", "// only\r\n", "[/* still empty */]"] {
++            assert!(edited(empty, &[])?.eq(empty));
++            let result = edited(empty, &[draft.clone()])?;
++            assert_eq!(
++                parse_run_configurations(&result)?[0].template,
++                draft.template
++            );
++            if empty.contains("only") || empty.contains("still empty") {
++                assert!(result.contains(empty.trim_matches(['[', ']'])));
++            }
++        }
++        for text in [
++            "[17]",
++            "[17,]",
++            "[17 /* before comma */,]",
++            "[17 // after last\n]",
++        ] {
++            let result = edited(text, &[draft.clone()])?;
++            assert_eq!(
++                parse_run_configurations(&result)?[0].original_index,
++                Some(1)
++            );
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn validate_new_or_renamed_labels_and_edited_environment() -> Result<()> {
++        let text = r#"[{"label":"same","command":"a"},{"label":"same","command":"b"}]"#;
++        let mut drafts = parse_run_configurations(text)?;
++        drafts[0].template.command = "updated".into();
++        assert!(edit_run_configurations(text, &drafts).is_ok());
++
++        let mut duplicate = drafts[0].clone();
++        duplicate.original_index = None;
++        drafts.push(duplicate);
++        assert!(edit_run_configurations(text, &drafts).is_err());
++        drafts[2].template.label = "unique".into();
++        drafts[2]
++            .template
++            .env
++            .insert("BAD=NAME".into(), "value".into());
++        assert!(edit_run_configurations(text, &drafts).is_err());
++        drafts[2].template.env.clear();
++        drafts[2].template.args = vec![String::new(), "a b".into()];
++        assert!(edit_run_configurations(text, &drafts).is_ok());
++        assert!(edit_run_configurations("[{", &[]).is_err());
++        Ok(())
++    }
++}
+diff --git a/crates/tasks_ui/src/run_configurations_dialog.rs b/crates/tasks_ui/src/run_configurations_dialog.rs
+new file mode 100644
+index 0000000..44c1615
+--- /dev/null
++++ b/crates/tasks_ui/src/run_configurations_dialog.rs
+@@ -0,0 +1,153 @@
++use std::{path::Path, sync::Arc};
++
++use anyhow::{Context as _, Result, ensure};
++use gpui::{AsyncWindowContext, Context, Entity, Window};
++use project::{Project, WorktreeId};
++use util::ResultExt as _;
++use workspace::{Workspace, notifications::NotifyTaskExt as _};
++use zed_actions::EditProjectRunConfigurations;
++
++use super::{
++    run_configuration_editor::RunConfigurationsEditor,
++    run_configuration_settings::{
++        RunConfigurationDraft, edit_run_configurations, parse_run_configurations,
++    },
++    run_file::{PROJECT_TASKS_PATH, check_trust, open_tasks_buffer, task_file_write_lock},
++};
++
++pub(super) fn open(
++    workspace: &mut Workspace,
++    action: &EditProjectRunConfigurations,
++    window: &mut Window,
++    cx: &mut Context<Workspace>,
++) {
++    let project = workspace.project().clone();
++    let worktree_id = WorktreeId::from_usize(action.worktree);
++    let selected = action.selected.clone();
++    cx.spawn_in(window, async move |workspace, cx| {
++        ensure!(
++            project.read_with(cx, |project, _| project.is_local()),
++            "Run Configurations can be edited in local projects"
++        );
++        let worktree = project
++            .read_with(cx, |project, cx| project.worktree_for_id(worktree_id, cx))
++            .context("The project folder is no longer open")?;
++        let root = worktree
++            .read_with(cx, |worktree, _| {
++                (!worktree.is_single_file()).then(|| worktree.abs_path())
++            })
++            .context("Open the containing folder to edit run configurations")?;
++        check_trust(&project, worktree_id, cx)?;
++        let snapshot = read_tasks(&project, worktree_id, &root, cx).await?;
++        let drafts = parse_run_configurations(&snapshot.buffer)?;
++        let editor_workspace = workspace.clone();
++        workspace.update_in(cx, |workspace, window, cx| {
++            workspace.toggle_modal(window, cx, |window, cx| {
++                RunConfigurationsEditor::new(
++                    drafts,
++                    selected,
++                    move |drafts, selected, window, cx| {
++                        let project = project.clone();
++                        let root = root.clone();
++                        let snapshot = snapshot.clone();
++                        let editor_workspace = editor_workspace.clone();
++                        cx.spawn_in(window, async move |_, cx| {
++                            save_tasks(&project, worktree_id, &root, &snapshot, &drafts, cx)
++                                .await?;
++                            if let Some(label) = selected {
++                                editor_workspace
++                                    .update(cx, |_, cx| {
++                                        cx.emit(workspace::Event::RunConfigurationSelected {
++                                            worktree: worktree_id,
++                                            label,
++                                        });
++                                    })
++                                    .log_err();
++                            }
++                            Ok(())
++                        })
++                    },
++                    window,
++                    cx,
++                )
++            });
++        })?;
++        Ok::<_, anyhow::Error>(())
++    })
++    .detach_and_notify_err(cx.weak_entity(), window, cx);
++}
++
++#[derive(Clone)]
++struct TaskFileSnapshot {
++    buffer: Arc<str>,
++    disk: Option<Arc<str>>,
++}
++
++async fn read_tasks(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    root: &Path,
++    cx: &mut AsyncWindowContext,
++) -> Result<TaskFileSnapshot> {
++    let Some(buffer) = open_tasks_buffer(project, worktree, root, false, cx).await? else {
++        return Ok(TaskFileSnapshot {
++            buffer: Arc::from(""),
++            disk: None,
++        });
++    };
++    let text = buffer.read_with(cx, |buffer, _| {
++        ensure!(
++            !buffer.is_dirty() && !buffer.has_conflict(),
++            "Save .zed/tasks.json before opening Run Configurations"
++        );
++        Ok::<_, anyhow::Error>(buffer.text())
++    })?;
++    let fs = project.read_with(cx, |project, _| project.fs().clone());
++    let disk = fs.load(&root.join(PROJECT_TASKS_PATH)).await?;
++    ensure!(
++        disk.replace("\r\n", "\n") == text,
++        ".zed/tasks.json changed on disk; reopen Run Configurations"
++    );
++    Ok(TaskFileSnapshot {
++        buffer: Arc::from(text),
++        disk: Some(Arc::from(disk)),
++    })
++}
++
++async fn save_tasks(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    root: &Path,
++    snapshot: &TaskFileSnapshot,
++    drafts: &[RunConfigurationDraft],
++    cx: &mut AsyncWindowContext,
++) -> Result<()> {
++    check_trust(project, worktree, cx)?;
++    let write_lock = cx.update(|_, cx| task_file_write_lock(cx))?;
++    let _write = write_lock.lock().await;
++    let current = read_tasks(project, worktree, root, cx).await?;
++    ensure!(
++        current.disk == snapshot.disk && current.buffer == snapshot.buffer,
++        ".zed/tasks.json changed while the dialog was open. Reopen Run Configurations to edit the latest version."
++    );
++    let edits = edit_run_configurations(&snapshot.buffer, drafts)?;
++    if edits.is_empty() {
++        return Ok(());
++    }
++    let buffer = open_tasks_buffer(project, worktree, root, true, cx)
++        .await?
++        .context("Could not open .zed/tasks.json")?;
++    buffer.update(cx, |buffer, cx| {
++        ensure!(
++            !buffer.is_dirty()
++                && !buffer.has_conflict()
++                && buffer.text() == snapshot.buffer.as_ref(),
++            ".zed/tasks.json changed while the dialog was open"
++        );
++        buffer.edit(edits, None, cx);
++        Ok::<_, anyhow::Error>(())
++    })?;
++    project
++        .update(cx, |project, cx| project.save_buffer(buffer, cx))
++        .await
++}
+diff --git a/crates/tasks_ui/src/run_file.rs b/crates/tasks_ui/src/run_file.rs
+new file mode 100644
+index 0000000..f47f61e
+--- /dev/null
++++ b/crates/tasks_ui/src/run_file.rs
+@@ -0,0 +1,600 @@
++use std::{ops::Range, path::Path, sync::Arc};
++
++use anyhow::{Context as _, Result, ensure};
++use futures::lock::Mutex;
++use gpui::{App, AsyncWindowContext, Context, Entity, Global, Window};
++use project::{Project, TaskSourceKind, WorktreeId, trusted_worktrees::TrustedWorktrees};
++use serde_json::Value;
++use task::TaskTemplate;
++use util::rel_path::RelPath;
++use workspace::{Workspace, notifications::NotifyTaskExt as _};
++use zed_actions::{RunProjectConfiguration, RunProjectFile};
++
++/// Serializes edits of `.zed/tasks.json` made by Run File and the
++/// Run Configurations dialog across their await points.
++#[derive(Default)]
++struct TaskFileWriteLock(Arc<Mutex<()>>);
++
++impl Global for TaskFileWriteLock {}
++
++pub(super) fn task_file_write_lock(cx: &mut App) -> Arc<Mutex<()>> {
++    cx.default_global::<TaskFileWriteLock>().0.clone()
++}
++pub(super) const PROJECT_TASKS_PATH: &str = ".zed/tasks.json";
++
++pub(super) fn run_project_file(
++    workspace: &mut Workspace,
++    action: &RunProjectFile,
++    window: &mut Window,
++    cx: &mut Context<Workspace>,
++) {
++    let project = workspace.project().clone();
++    let worktree_id = WorktreeId::from_usize(action.worktree);
++    let path = action.path.clone();
++    let write_lock = task_file_write_lock(cx);
++    cx.spawn_in(window, async move |workspace, cx| {
++        ensure!(
++            project.read_with(cx, |project, _| project.is_local()),
++            "Run File is available in local projects"
++        );
++        let worktree = project
++            .read_with(cx, |project, cx| project.worktree_for_id(worktree_id, cx))
++            .context("The project folder is no longer open")?;
++        let root = worktree.read_with(cx, |worktree, _| worktree.abs_path());
++        ensure!(
++            worktree.read_with(cx, |worktree, _| !worktree.is_single_file()),
++            "Open the containing folder to save run configurations"
++        );
++
++        check_trust(&project, worktree_id, cx)?;
++
++        let file = RelPath::from_unix_str(path.to_str().context("Invalid file path")?)?;
++        let template = project::run_profile::run_profile(file.as_std_path())
++            .context("No run configuration is available for this file")?;
++        ensure!(
++            worktree.read_with(cx, |worktree, _| {
++                worktree
++                    .entry_for_path(file)
++                    .is_some_and(|entry| entry.is_file())
++            }),
++            "The selected file no longer exists"
++        );
++        save_file(&project, worktree_id, file, cx).await?;
++
++        let config_rel = RelPath::from_unix_str(PROJECT_TASKS_PATH)?;
++        let directory = config_rel
++            .parent()
++            .context("Invalid run configuration directory")?;
++        let write_guard = write_lock.lock().await;
++        let config = open_tasks_buffer(&project, worktree_id, &root, true, cx)
++            .await?
++            .context("Could not open .zed/tasks.json")?;
++        let (mut task, changed) = config.update(cx, |buffer, cx| {
++            ensure!(
++                !buffer.is_dirty() && !buffer.has_conflict(),
++                "Save .zed/tasks.json before adding a new run configuration"
++            );
++            let (task, edits) = upsert_profile(&buffer.text(), template)?;
++            let changed = !edits.is_empty();
++            if changed {
++                buffer.edit(edits, None, cx);
++            }
++            Ok::<_, anyhow::Error>((task, changed))
++        })?;
++        if changed {
++            project
++                .update(cx, |project, cx| project.save_buffer(config, cx))
++                .await?;
++        }
++        drop(write_guard);
++        apply_python_toolchain(&project, worktree_id, file, &mut task, cx).await;
++
++        workspace.update_in(cx, |workspace, window, cx| {
++            let source = TaskSourceKind::Worktree {
++                id: worktree_id,
++                directory_in_worktree: Arc::from(directory),
++                id_base: format!("local worktree tasks from directory {directory:?}").into(),
++            };
++            cx.emit(workspace::Event::RunConfigurationSelected {
++                worktree: worktree_id,
++                label: task.label.clone(),
++            });
++            schedule_file_configuration(workspace, source, &task, &root, window, cx)
++        })??;
++        Ok::<_, anyhow::Error>(())
++    })
++    .detach_and_notify_err(cx.weak_entity(), window, cx);
++}
++
++/// Startup profiles store the file rather than a snapshot of Zed's current Python
++/// toolchain, so changing the interpreter also affects the next toolbar run.
++pub(super) fn run_saved_configuration(
++    workspace: &mut Workspace,
++    action: &RunProjectConfiguration,
++    window: &mut Window,
++    cx: &mut Context<Workspace>,
++) -> bool {
++    let project = workspace.project().clone();
++    let worktree_id = WorktreeId::from_usize(action.worktree);
++    let Some((source, mut task)) = project
++        .read(cx)
++        .task_store()
++        .read(cx)
++        .task_inventory()
++        .and_then(|inventory| {
++            inventory
++                .read(cx)
++                .project_run_configuration(worktree_id, &action.label)
++        })
++    else {
++        return false;
++    };
++    let Some(path) = task
++        .env
++        .get("RUN_FILE_RELATIVE")
++        .map(|path| path.replace("$$", "$"))
++    else {
++        return false;
++    };
++
++    cx.spawn_in(window, async move |workspace, cx| {
++        check_trust(&project, worktree_id, cx)?;
++        let worktree = project
++            .read_with(cx, |project, cx| project.worktree_for_id(worktree_id, cx))
++            .context("The project folder is no longer open")?;
++        let root = worktree.read_with(cx, |worktree, _| worktree.abs_path());
++        let file = RelPath::from_unix_str(&path)?;
++        save_file(&project, worktree_id, file, cx).await?;
++        apply_python_toolchain(&project, worktree_id, file, &mut task, cx).await;
++        workspace.update_in(cx, |workspace, window, cx| {
++            schedule_file_configuration(workspace, source, &task, &root, window, cx)
++        })??;
++        Ok::<_, anyhow::Error>(())
++    })
++    .detach_and_notify_err(cx.weak_entity(), window, cx);
++    true
++}
++
++fn schedule_file_configuration(
++    workspace: &mut Workspace,
++    source: TaskSourceKind,
++    task: &TaskTemplate,
++    root: &Path,
++    window: &mut Window,
++    cx: &mut Context<Workspace>,
++) -> Result<()> {
++    ensure!(
++        workspace.can_schedule_tasks(cx),
++        "Unable to start the run configuration"
++    );
++    let mut resolved = task
++        .resolve_task(&source.to_id_base(), &super::worktree_context(root))
++        .context("Unable to resolve the run configuration")?;
++    if task.command.ends_with(" zed-run-file") {
++        for argument in &mut resolved.resolved.args {
++            *argument = project::run_profile::quote_run_file_arg(argument);
++        }
++    }
++    workspace.schedule_resolved_task(source, resolved, false, window, cx);
++    Ok(())
++}
++
++pub(super) fn check_trust(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    cx: &mut AsyncWindowContext,
++) -> Result<()> {
++    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
++    let trusted = cx.update(|_, cx| {
++        TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
++            trust.update(cx, |trust, cx| {
++                trust.can_trust(&worktree_store, worktree, cx)
++            })
++        })
++    })?;
++    ensure!(trusted, "Trust this project before running its files");
++    Ok(())
++}
++
++pub(super) async fn open_tasks_buffer(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    root: &Path,
++    create: bool,
++    cx: &mut AsyncWindowContext,
++) -> Result<Option<Entity<language::Buffer>>> {
++    let fs = project.read_with(cx, |project, _| project.fs().clone());
++    let directory = root.join(".zed");
++    let path = root.join(PROJECT_TASKS_PATH);
++    if let Some(metadata) = fs.metadata(&directory).await? {
++        ensure!(
++            metadata.is_dir && !metadata.is_symlink,
++            ".zed must be a project directory"
++        );
++    } else if create {
++        fs.create_dir(&directory).await?;
++    } else {
++        return Ok(None);
++    }
++    if let Some(metadata) = fs.metadata(&path).await? {
++        ensure!(
++            !metadata.is_dir && !metadata.is_symlink && !metadata.is_fifo,
++            ".zed/tasks.json must be a regular project file"
++        );
++    } else if create {
++        fs.create_file(&path, Default::default()).await?;
++    } else {
++        return Ok(None);
++    }
++    let relative = RelPath::from_unix_str(PROJECT_TASKS_PATH)?;
++    project
++        .update(cx, |project, cx| {
++            project.open_buffer((worktree, relative), cx)
++        })
++        .await
++        .map(Some)
++}
++
++async fn save_file(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    file: &RelPath,
++    cx: &mut AsyncWindowContext,
++) -> Result<()> {
++    let buffer = project
++        .update(cx, |project, cx| project.open_buffer((worktree, file), cx))
++        .await?;
++    if buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
++        ensure!(
++            !buffer.read_with(cx, |buffer, _| buffer.has_conflict()),
++            "Resolve the selected file's save conflict before running it"
++        );
++        project
++            .update(cx, |project, cx| project.save_buffer(buffer, cx))
++            .await?;
++    }
++    Ok(())
++}
++
++async fn apply_python_toolchain(
++    project: &Entity<Project>,
++    worktree: WorktreeId,
++    file: &RelPath,
++    task: &mut TaskTemplate,
++    cx: &mut AsyncWindowContext,
++) {
++    if file
++        .as_std_path()
++        .extension()
++        .and_then(|extension| extension.to_str())
++        != Some("py")
++        || task.env.contains_key("RUN_FILE_PYTHON")
++    {
++        return;
++    }
++    if let Some(toolchain) = project
++        .read_with(cx, |project, cx| {
++            project.active_toolchain((worktree, file).into(), "Python".into(), cx)
++        })
++        .await
++    {
++        task.env
++            .insert("RUN_FILE_PYTHON".into(), toolchain.path.replace('$', "$$"));
++    }
++}
++
++type TextEdits = Vec<(Range<usize>, String)>;
++
++fn upsert_profile(text: &str, mut template: TaskTemplate) -> Result<(TaskTemplate, TextEdits)> {
++    if text.trim().is_empty() {
++        let serialized = serialized_profile(&template)?;
++        return Ok((
++            template,
++            vec![(0..text.len(), format!("[\n{serialized}\n]\n"))],
++        ));
++    }
++
++    let existing: Vec<Value> = settings::parse_json_with_comments(text)
++        .context("Fix .zed/tasks.json before adding a run configuration")?;
++    let has_label = |label: &str| {
++        existing
++            .iter()
++            .any(|task| task["label"].as_str() == Some(label))
++    };
++    let matched = if let Some(path) = template.env.get("RUN_FILE_RELATIVE") {
++        existing
++            .iter()
++            .filter(|task| task["env"]["RUN_FILE_RELATIVE"].as_str() == Some(path))
++            .min_by_key(|task| task["label"].as_str() != Some(&template.label))
++    } else {
++        existing
++            .iter()
++            .find(|task| task["label"].as_str() == Some(&template.label))
++    };
++    if let Some(task) = matched {
++        return Ok((serde_json::from_value(task.clone())?, Vec::new()));
++    }
++    if has_label(&template.label) {
++        let base_label = template.label.clone();
++        for suffix in 2.. {
++            let label = format!("{base_label} ({suffix})");
++            if !has_label(&label) {
++                template.label = label;
++                break;
++            }
++        }
++    }
++
++    // Edit only the array boundary so the user's comments and formatting survive.
++    let mut parser = tree_sitter::Parser::new();
++    parser.set_language(&tree_sitter_json::LANGUAGE.into())?;
++    let tree = parser
++        .parse(text, None)
++        .context("Could not parse .zed/tasks.json")?;
++    let root = tree.root_node();
++    let mut cursor = root.walk();
++    let array = root
++        .named_children(&mut cursor)
++        .find(|node| node.kind() == "array")
++        .context("Expected an array in .zed/tasks.json")?;
++    let mut cursor = array.walk();
++    // A trailing comma parses as a comma followed by a missing (zero-width) value.
++    let children = array
++        .children(&mut cursor)
++        .filter(|node| node.kind() != "comment" && !node.is_missing())
++        .collect::<Vec<_>>();
++    let (closing, preceding) = children
++        .split_last()
++        .context("Missing closing bracket in .zed/tasks.json")?;
++    ensure!(
++        closing.kind() == "]",
++        "Missing closing bracket in .zed/tasks.json"
++    );
++    let serialized = serialized_profile(&template)?;
++    let offset = closing.start_byte();
++    let mut edits = Vec::with_capacity(2);
++    if let Some(last) = preceding.last()
++        && !matches!(last.kind(), "[" | ",")
++        && last
++            .utf8_text(text.as_bytes())
++            .is_ok_and(|token| token != ",")
++    {
++        let end = last.end_byte();
++        if end == offset {
++            return Ok((
++                template,
++                vec![(offset..offset, format!(",\n{serialized}\n"))],
++            ));
++        }
++        edits.push((end..end, ",".into()));
++    }
++    edits.push((offset..offset, format!("\n{serialized}\n")));
++    Ok((template, edits))
++}
++
++fn serialized_profile(template: &TaskTemplate) -> Result<String> {
++    let mut profile = serde_json::to_value(template)?;
++    if let Value::Object(fields) = &mut profile {
++        let defaults = serde_json::to_value(TaskTemplate::default())?;
++        fields.retain(|key, value| {
++            value != &defaults[key] || matches!(key.as_str(), "label" | "command" | "args")
++        });
++        // The Rust defaults and JSON deserialization defaults differ for these flags.
++        fields.insert("show_summary".into(), template.show_summary.into());
++        fields.insert("show_command".into(), template.show_command.into());
++    }
++    Ok(serde_json::to_string_pretty(&profile)?
++        .lines()
++        .map(|line| format!("  {line}"))
++        .collect::<Vec<_>>()
++        .join("\n"))
++}
++
++#[cfg(test)]
++mod tests {
++    use gpui::TestAppContext;
++    use serde_json::json;
++
++    use super::*;
++    use crate::tests::{
++        PROJECT_ROOT, init_run_configuration_test, last_scheduled_run, project_run_configurations,
++        project_tasks_json, record_run_configuration_selections,
++    };
++
++    fn run_file(worktree: WorktreeId, path: &str) -> RunProjectFile {
++        RunProjectFile {
++            worktree: worktree.to_usize(),
++            path: path.into(),
++        }
++    }
++
++    fn saved_profiles(text: &str) -> Vec<Value> {
++        settings::parse_json_with_comments(text)
++            .unwrap_or_else(|error| panic!("invalid .zed/tasks.json ({error:#}):\n{text}"))
++    }
++
++    #[gpui::test]
++    async fn test_run_file_creates_selects_and_reuses_one_profile(cx: &mut TestAppContext) {
++        let (fs, workspace, worktree, cx) = init_run_configuration_test(
++            cx,
++            json!({
++                "src": {
++                    "script.py": "print('hello')\n",
++                    "notes.md": "",
++                },
++            }),
++        )
++        .await;
++        let (selections, _subscription) = record_run_configuration_selections(&workspace, cx);
++        let label = "Run File: src/script.py";
++
++        cx.dispatch_action(run_file(worktree, "src/script.py"));
++        cx.run_until_parked();
++
++        let created = project_tasks_json(&fs);
++        let profiles = saved_profiles(&created);
++        assert_eq!(profiles.len(), 1, "{created}");
++        assert_eq!(profiles[0]["label"], label);
++        assert_eq!(profiles[0]["env"]["RUN_FILE_RELATIVE"], "src/script.py");
++        assert_eq!(*selections.borrow(), [(worktree, label.to_string())]);
++        assert_eq!(
++            project_run_configurations(&workspace, worktree, cx),
++            [label]
++        );
++        let scheduled = last_scheduled_run(&workspace, cx).expect("the profile was started");
++        assert_eq!(scheduled.resolved.full_label, label);
++        assert_eq!(
++            scheduled.resolved.cwd.as_deref(),
++            Some(Path::new(PROJECT_ROOT))
++        );
++        assert_eq!(scheduled.resolved.env["RUN_FILE_ROOT"], PROJECT_ROOT);
++        assert_eq!(scheduled.resolved.env["RUN_FILE_RELATIVE"], "src/script.py");
++
++        cx.dispatch_action(run_file(worktree, "src/script.py"));
++        cx.run_until_parked();
++        assert_eq!(project_tasks_json(&fs), created, "rerunning must not edit");
++        assert_eq!(
++            *selections.borrow(),
++            [(worktree, label.to_string()), (worktree, label.to_string())]
++        );
++
++        cx.dispatch_action(run_file(worktree, "src/notes.md"));
++        cx.run_until_parked();
++        assert_eq!(project_tasks_json(&fs), created);
++        assert_eq!(selections.borrow().len(), 2);
++    }
++
++    #[gpui::test]
++    async fn test_run_file_reuses_renamed_profile_and_keeps_comments(cx: &mut TestAppContext) {
++        let generated =
++            project::run_profile::run_profile(Path::new("src/script.py")).expect("Python profile");
++        let command = serde_json::to_string(&generated.command).expect("serialize command");
++        let original = format!(
++            r#"// Project tasks, edited by hand
++[
++  {{
++    "label": "Build", // keep this comment
++    "command": "make",
++    "future_option": {{"nested": [1, 2]}}
++  }},
++  /* the user renamed the generated profile */
++  {{
++    "label": "My script",
++    "command": {command},
++    "args": ["--verbose"],
++    "env": {{"RUN_FILE_ROOT": "$ZED_WORKTREE_ROOT", "RUN_FILE_RELATIVE": "src/script.py"}},
++    "cwd": "$ZED_WORKTREE_ROOT",
++    "show_summary": true,
++    "unknown_profile_field": "keep",
++  }},
++  {{"label": "Run File: src/other.py", "command": "echo unrelated"}},
++]
++"#
++        );
++        let (fs, workspace, worktree, cx) = init_run_configuration_test(
++            cx,
++            json!({
++                ".zed": { "tasks.json": original.clone() },
++                "src": { "script.py": "", "other.py": "" },
++            }),
++        )
++        .await;
++        let (selections, _subscription) = record_run_configuration_selections(&workspace, cx);
++
++        cx.dispatch_action(run_file(worktree, "src/script.py"));
++        cx.run_until_parked();
++        assert_eq!(project_tasks_json(&fs), original);
++        assert_eq!(*selections.borrow(), [(worktree, "My script".to_string())]);
++        let scheduled = last_scheduled_run(&workspace, cx).expect("the profile was started");
++        assert_eq!(scheduled.resolved.full_label, "My script");
++        // Run File profiles pass arguments to the child shell as literal words.
++        assert_eq!(scheduled.resolved.args, ["'--verbose'"]);
++
++        cx.dispatch_action(run_file(worktree, "src/other.py"));
++        cx.run_until_parked();
++        let updated = project_tasks_json(&fs);
++        for kept in [
++            "// Project tasks, edited by hand",
++            r#""label": "Build", // keep this comment"#,
++            r#""future_option": {"nested": [1, 2]}"#,
++            "/* the user renamed the generated profile */",
++            r#""unknown_profile_field": "keep","#,
++            r#"{"label": "Run File: src/other.py", "command": "echo unrelated"},"#,
++        ] {
++            assert!(updated.contains(kept), "{kept:?} missing from {updated}");
++        }
++        let labels = saved_profiles(&updated)
++            .iter()
++            .map(|profile| profile["label"].as_str().unwrap_or_default().to_string())
++            .collect::<Vec<_>>();
++        assert_eq!(
++            labels,
++            [
++                "Build",
++                "My script",
++                "Run File: src/other.py",
++                "Run File: src/other.py (2)"
++            ]
++        );
++        assert_eq!(
++            selections.borrow().last(),
++            Some(&(worktree, "Run File: src/other.py (2)".to_string()))
++        );
++
++        cx.dispatch_action(run_file(worktree, "src/other.py"));
++        cx.run_until_parked();
++        assert_eq!(project_tasks_json(&fs), updated);
++        assert_eq!(
++            project_run_configurations(&workspace, worktree, cx),
++            [
++                "Build",
++                "My script",
++                "Run File: src/other.py",
++                "Run File: src/other.py (2)"
++            ]
++        );
++    }
++
++    #[test]
++    fn adds_once_without_losing_comments_or_other_tasks() {
++        let first = TaskTemplate {
++            label: "Run: two.py".into(),
++            command: "python3".into(),
++            ..TaskTemplate::default()
++        };
++        for original in [
++            "",
++            "[]",
++            "[{\"label\":\"Other\",\"command\":\"true\"}]",
++            "[\n  {\"label\":\"Other\",\"command\":\"true\"}, // keep\n]",
++            "[\n  {\"label\":\"Other\",\"command\":\"true\"},\n]",
++        ] {
++            let (_, edits) = upsert_profile(original, first.clone()).unwrap();
++            let mut saved = original.to_string();
++            for (range, replacement) in edits.into_iter().rev() {
++                saved.replace_range(range, &replacement);
++            }
++            if original.contains("// keep") {
++                assert!(saved.contains("// keep"));
++            }
++            let (selected, edits) = upsert_profile(&saved, first.clone()).unwrap();
++            assert_eq!(selected, first);
++            assert!(edits.is_empty());
++        }
++    }
++
++    #[test]
++    fn right_click_reuses_a_renamed_file_profile() {
++        let profile = project::run_profile::run_profile(Path::new("src/script.py")).unwrap();
++        let saved = r#"[{
++          "label": "A name chosen in the editor",
++          "command": "python3",
++          "env": {"RUN_FILE_RELATIVE": "src/script.py"},
++          "args": ["one", "two"]
++        }]"#;
++        let (result, edits) = upsert_profile(saved, profile).unwrap();
++        assert_eq!(result.label, "A name chosen in the editor");
++        assert_eq!(result.args, ["one", "two"]);
++        assert!(edits.is_empty());
++    }
++}
+diff --git a/crates/tasks_ui/src/tasks_ui.rs b/crates/tasks_ui/src/tasks_ui.rs
+index a50f175..90eb0bf 100644
+--- a/crates/tasks_ui/src/tasks_ui.rs
++++ b/crates/tasks_ui/src/tasks_ui.rs
+@@ -15,6 +15,10 @@ use tree_sitter::{Query, StreamingIterator as _};
+ use workspace::Workspace;
+ 
+ mod modal;
++mod run_configuration_editor;
++mod run_configuration_settings;
++mod run_configurations_dialog;
++mod run_file;
+ 
+ pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TasksModal};
+ 
+@@ -105,6 +109,35 @@ pub fn init(cx: &mut App) {
+         |workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>| {
+             workspace
+                 .register_action(spawn_task_or_modal)
++                .register_action(run_file::run_project_file)
++                .register_action(run_configurations_dialog::open)
++                .register_action(
++                    |workspace, action: &zed_actions::RunProjectConfiguration, window, cx| {
++                        if run_file::run_saved_configuration(workspace, action, window, cx) {
++                            return;
++                        }
++                        let worktree = project::WorktreeId::from_usize(action.worktree);
++                        let label = action.label.clone();
++                        let mut matched = false;
++                        spawn_tasks_filtered(
++                            move |(source, task)| {
++                                if !matched
++                                    && source.is_project_run_configuration(worktree)
++                                    && task.label == label
++                                {
++                                    matched = true;
++                                    true
++                                } else {
++                                    false
++                                }
++                            },
++                            None,
++                            window,
++                            cx,
++                        )
++                        .detach_and_log_err(cx);
++                    },
++                )
+                 .register_action(move |workspace, action: &modal::Rerun, window, cx| {
+                     if let Some((task_source_kind, mut last_scheduled_task)) = workspace
+                         .project()
+@@ -538,13 +571,15 @@ fn worktree_context(worktree_abs_path: &Path) -> TaskContext {
+ #[cfg(test)]
+ mod tests {
+     use std::{
++        cell::RefCell,
+         collections::HashMap,
+         path::{Path, PathBuf},
++        rc::Rc,
+         sync::Arc,
+     };
+ 
+     use editor::{Editor, MultiBufferOffset, SelectionEffects};
+-    use gpui::{Entity, TestAppContext, UpdateGlobal, VisualTestContext};
++    use gpui::{Entity, Subscription, TestAppContext, UpdateGlobal, VisualTestContext};
+     use language::{Language, LanguageConfig};
+     use node_runtime::NodeRuntime;
+     use project::{
+@@ -1463,4 +1498,94 @@ mod tests {
+             state
+         })
+     }
++
++    pub(crate) const PROJECT_ROOT: &str = path!("/project");
++    pub(crate) const PROJECT_TASKS: &str = path!("/project/.zed/tasks.json");
++
++    /// A trusted local project at [`PROJECT_ROOT`], as run configurations require.
++    pub(crate) async fn init_run_configuration_test(
++        cx: &mut TestAppContext,
++        tree: serde_json::Value,
++    ) -> (
++        Arc<FakeFs>,
++        Entity<Workspace>,
++        WorktreeId,
++        &mut VisualTestContext,
++    ) {
++        init_test(cx);
++        cx.update(|cx| {
++            project::trusted_worktrees::init(Default::default(), cx);
++            SettingsStore::update_global(cx, |store, cx| {
++                store.update_user_settings(cx, |settings| {
++                    settings.session.get_or_insert_default().trust_all_worktrees = Some(true);
++                });
++            });
++        });
++        let fs = FakeFs::new(cx.executor());
++        fs.insert_tree(PROJECT_ROOT, tree).await;
++        let project = Project::test(fs.clone(), [Path::new(PROJECT_ROOT)], cx).await;
++        let worktree = project.read_with(cx, |project, cx| {
++            project
++                .worktrees(cx)
++                .next()
++                .expect("project has a worktree")
++                .read(cx)
++                .id()
++        });
++        let (multi_workspace, cx) =
++            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
++        cx.run_until_parked();
++        (fs, workspace, worktree, cx)
++    }
++
++    pub(crate) fn project_tasks_json(fs: &FakeFs) -> String {
++        String::from_utf8(
++            fs.read_file_sync(PROJECT_TASKS)
++                .expect(".zed/tasks.json exists"),
++        )
++        .expect("UTF-8 tasks.json")
++    }
++
++    pub(crate) fn project_run_configurations(
++        workspace: &Entity<Workspace>,
++        worktree: WorktreeId,
++        cx: &mut VisualTestContext,
++    ) -> Vec<String> {
++        let mut labels = task_inventory(workspace, cx).read_with(cx, |inventory, _| {
++            inventory
++                .project_run_configurations(worktree)
++                .collect::<Vec<_>>()
++        });
++        labels.sort();
++        labels
++    }
++
++    pub(crate) fn last_scheduled_run(
++        workspace: &Entity<Workspace>,
++        cx: &mut VisualTestContext,
++    ) -> Option<ResolvedTask> {
++        task_inventory(workspace, cx).read_with(cx, |inventory, _| {
++            inventory
++                .last_scheduled_task(None)
++                .map(|(_, scheduled)| scheduled)
++        })
++    }
++
++    /// Records the run configurations selected for the title bar.
++    pub(crate) fn record_run_configuration_selections(
++        workspace: &Entity<Workspace>,
++        cx: &mut VisualTestContext,
++    ) -> (Rc<RefCell<Vec<(WorktreeId, String)>>>, Subscription) {
++        let selections: Rc<RefCell<Vec<(WorktreeId, String)>>> = Rc::default();
++        let subscription = cx.update(|_, cx| {
++            let selections = selections.clone();
++            cx.subscribe(workspace, move |_, event: &workspace::Event, _| {
++                if let workspace::Event::RunConfigurationSelected { worktree, label } = event {
++                    selections.borrow_mut().push((*worktree, label.clone()));
++                }
++            })
++        });
++        (selections, subscription)
++    }
+ }
+diff --git a/crates/title_bar/src/run_configurations.rs b/crates/title_bar/src/run_configurations.rs
+new file mode 100644
+index 0000000..878bd0e
+--- /dev/null
++++ b/crates/title_bar/src/run_configurations.rs
+@@ -0,0 +1,331 @@
++use std::collections::BTreeMap;
++
++use db::kvp::KeyValueStore;
++use gpui::{Anchor, Focusable as _, TaskExt as _};
++use project::WorktreeId;
++use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
++use util::ResultExt as _;
++
++use crate::TitleBar;
++
++#[derive(Default)]
++pub(crate) struct RunConfigurations {
++    selected: BTreeMap<WorktreeId, Option<String>>,
++    selected_worktree: Option<WorktreeId>,
++}
++
++impl TitleBar {
++    fn run_configuration_key(&self, worktree: WorktreeId, cx: &App) -> Option<String> {
++        let project = self.project.read(cx);
++        if !project.is_local() {
++            return None;
++        }
++        let root = project.worktree_for_id(worktree, cx)?.read(cx).abs_path();
++        Some(format!("title-bar/run-configuration/{}", root.display()))
++    }
++
++    pub(crate) fn select_run_configuration(
++        &mut self,
++        worktree: WorktreeId,
++        label: String,
++        cx: &mut Context<Self>,
++    ) {
++        self.run_configurations
++            .selected
++            .insert(worktree, Some(label.clone()));
++        self.run_configurations.selected_worktree = Some(worktree);
++        if let Some(key) = self.run_configuration_key(worktree, cx) {
++            let store = KeyValueStore::global(cx);
++            cx.background_spawn(async move { store.write_kvp(key, label).await })
++                .detach_and_log_err(cx);
++        }
++        cx.notify();
++    }
++
++    pub(crate) fn render_run_configurations(
++        &mut self,
++        cx: &mut Context<Self>,
++    ) -> Option<AnyElement> {
++        let project = self.project.read(cx);
++        let active_path = self
++            .workspace
++            .upgrade()
++            .and_then(|workspace| workspace.read(cx).active_item(cx))
++            .and_then(|item| item.project_path(cx));
++        let worktree_entity = self
++            .run_configurations
++            .selected_worktree
++            .or_else(|| active_path.map(|path| path.worktree_id))
++            .and_then(|worktree| project.worktree_for_id(worktree, cx))
++            .or_else(|| self.effective_active_worktree(cx))?;
++        let worktree = worktree_entity.read(cx).id();
++        let preference = self.run_configuration_key(worktree, cx);
++        let inventory = project.task_store().read(cx).task_inventory()?;
++        let mut configurations = inventory
++            .read(cx)
++            .project_run_configurations(worktree)
++            .collect::<Vec<_>>();
++        configurations.sort();
++        configurations.dedup();
++
++        let store = KeyValueStore::global(cx);
++        let current = self
++            .run_configurations
++            .selected
++            .entry(worktree)
++            .or_insert_with(|| {
++                preference
++                    .as_ref()
++                    .and_then(|key| store.read_kvp(key).ok().flatten())
++            })
++            .as_ref();
++        let selected = current
++            .and_then(|label| configurations.iter().find(|name| *name == label))
++            .or_else(|| configurations.first())
++            .cloned();
++        let workspace = self.workspace.clone();
++
++        let selector = PopoverMenu::new("run-configuration-selector")
++            .anchor(Anchor::TopRight)
++            .trigger_with_tooltip(
++                Button::new(
++                    "select-run-configuration",
++                    selected.as_ref().map_or_else(
++                        || "Run configurations".to_string(),
++                        |label| util::truncate_and_trailoff(label, 30),
++                    ),
++                )
++                .label_size(LabelSize::Small)
++                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
++                Tooltip::text("Select run configuration"),
++            )
++            .menu({
++                let selected_label = selected.clone();
++                let title_bar = cx.weak_entity();
++                let workspace = workspace.clone();
++                move |window, cx| {
++                    let focus = workspace.upgrade()?.read(cx).focus_handle(cx);
++                    ContextMenu::build(window, cx, |mut menu, _, _| {
++                        for label in &configurations {
++                            let is_selected = selected_label.as_ref() == Some(label);
++                            let label = label.clone();
++                            let title_bar = title_bar.clone();
++                            menu = menu.toggleable_entry(
++                                label.clone(),
++                                is_selected,
++                                IconPosition::Start,
++                                None,
++                                move |_, cx| {
++                                    title_bar
++                                        .update(cx, |title_bar, cx| {
++                                            title_bar.select_run_configuration(
++                                                worktree,
++                                                label.clone(),
++                                                cx,
++                                            );
++                                        })
++                                        .log_err();
++                                },
++                            );
++                        }
++                        menu.context(focus)
++                            .when(!configurations.is_empty(), |menu| menu.separator())
++                            .action(
++                                "Edit Run Configurations…",
++                                Box::new(zed_actions::EditProjectRunConfigurations {
++                                    worktree: worktree.to_usize(),
++                                    selected: selected_label.clone(),
++                                }),
++                            )
++                    })
++                    .into()
++                }
++            });
++
++        let can_run = selected.is_some()
++            && workspace
++                .upgrade()
++                .is_some_and(|workspace| workspace.read(cx).can_schedule_tasks(cx));
++        let run = IconButton::new("run-selected-configuration", IconName::PlayFilled)
++            .icon_color(Color::Success)
++            .disabled(!can_run)
++            .tooltip(Tooltip::text("Run selected configuration"))
++            .on_click(move |_, window, cx| {
++                if let (Some(workspace), Some(label)) = (workspace.upgrade(), selected.as_ref()) {
++                    workspace.read(cx).focus_handle(cx).dispatch_action(
++                        &zed_actions::RunProjectConfiguration {
++                            worktree: worktree.to_usize(),
++                            label: label.clone(),
++                        },
++                        window,
++                        cx,
++                    );
++                }
++            });
++        Some(
++            h_flex()
++                .gap_0p5()
++                .child(selector)
++                .child(run)
++                .into_any_element(),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
++
++    use fs::{FakeFs, Fs as _};
++    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
++    use project::Project;
++    use settings::{SettingsStore, TitleBarVisibility};
++    use util::path;
++    use workspace::{MultiWorkspace, Workspace};
++    use zed_actions::RunProjectConfiguration;
++
++    use super::*;
++
++    const TASKS: &str = path!("/project/.zed/tasks.json");
++
++    struct Fixture<'a> {
++        fs: Arc<FakeFs>,
++        workspace: Entity<Workspace>,
++        worktree: WorktreeId,
++        started: Rc<RefCell<Vec<(usize, String)>>>,
++        cx: &'a mut VisualTestContext,
++    }
++
++    async fn init_test(cx: &mut TestAppContext) -> Fixture<'_> {
++        cx.update(|cx| {
++            let mut settings = SettingsStore::test(cx);
++            settings.update_user_settings(cx, |settings| {
++                settings.title_bar.get_or_insert_default().show = Some(TitleBarVisibility::Always);
++            });
++            cx.set_global(settings);
++            cx.set_global(db::AppDatabase::test_new());
++            theme_settings::init(theme::LoadThemes::JustBase, cx);
++            command_palette_hooks::init(cx);
++        });
++        let fs = FakeFs::new(cx.executor());
++        fs.create_dir(Path::new(path!("/project/.zed")))
++            .await
++            .expect("create .zed");
++        fs.insert_file(path!("/project/main.py"), Vec::new()).await;
++        fs.insert_file(
++            TASKS,
++            br#"[{"label": "Beta", "command": "echo beta"}, {"label": "Alpha", "command": "echo alpha"}]"#
++                .to_vec(),
++        )
++        .await;
++        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
++        let worktree = project.read_with(cx, |project, cx| {
++            project
++                .worktrees(cx)
++                .next()
++                .expect("project has a worktree")
++                .read(cx)
++                .id()
++        });
++        cx.update(|cx| {
++            let project = project.read(cx);
++            call::init(project.client(), project.user_store(), cx);
++            crate::init(cx);
++        });
++        let (multi_workspace, cx) =
++            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++        let workspace =
++            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
++        let started = Rc::new(RefCell::new(Vec::new()));
++        workspace.update_in(cx, |workspace, _, _| {
++            let started = started.clone();
++            workspace.register_action(move |_, action: &RunProjectConfiguration, _, _| {
++                started
++                    .borrow_mut()
++                    .push((action.worktree, action.label.clone()));
++            });
++        });
++        cx.run_until_parked();
++        Fixture {
++            fs,
++            workspace,
++            worktree,
++            started,
++            cx,
++        }
++    }
++
++    impl Fixture<'_> {
++        fn click_run(&mut self) -> Option<(usize, String)> {
++            self.cx.update(|window, _| window.refresh());
++            self.cx.run_until_parked();
++            let run = self
++                .cx
++                .debug_bounds("ICON-PlayFilled")
++                .expect("the run button is rendered in the title bar");
++            self.cx.simulate_click(run.center(), Modifiers::none());
++            self.cx.run_until_parked();
++            self.started.borrow_mut().pop()
++        }
++
++        fn configurations(&mut self) -> Vec<String> {
++            let worktree = self.worktree;
++            let mut labels = self.workspace.read_with(self.cx, |workspace, cx| {
++                workspace
++                    .project()
++                    .read(cx)
++                    .task_store()
++                    .read(cx)
++                    .task_inventory()
++                    .map(|inventory| {
++                        inventory
++                            .read(cx)
++                            .project_run_configurations(worktree)
++                            .collect::<Vec<_>>()
++                    })
++                    .unwrap_or_default()
++            });
++            labels.sort();
++            labels
++        }
++
++        fn select(&mut self, label: &str) {
++            let worktree = self.worktree;
++            let label = label.to_string();
++            self.workspace.update(self.cx, |_, cx| {
++                cx.emit(workspace::Event::RunConfigurationSelected { worktree, label });
++            });
++            self.cx.run_until_parked();
++        }
++    }
++
++    #[gpui::test]
++    async fn test_run_button_starts_the_selected_configuration(cx: &mut TestAppContext) {
++        let mut fixture = init_test(cx).await;
++        let worktree = fixture.worktree.to_usize();
++        assert_eq!(fixture.configurations(), ["Alpha", "Beta"]);
++
++        assert_eq!(
++            fixture.click_run(),
++            Some((worktree, "Alpha".to_string())),
++            "without a selection the first configuration by name is used"
++        );
++
++        fixture.select("Beta");
++        assert_eq!(fixture.click_run(), Some((worktree, "Beta".to_string())));
++
++        fixture
++            .fs
++            .insert_file(
++                TASKS,
++                br#"[{"label": "Alpha", "command": "echo alpha"}]"#.to_vec(),
++            )
++            .await;
++        fixture.cx.run_until_parked();
++        assert_eq!(
++            fixture.click_run(),
++            Some((worktree, "Alpha".to_string())),
++            "a removed selection falls back to an existing configuration"
++        );
++    }
++}
+diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
+index 4295f3c..c08d977 100644
+--- a/crates/title_bar/src/title_bar.rs
++++ b/crates/title_bar/src/title_bar.rs
+@@ -2,6 +2,7 @@ mod application_menu;
+ pub mod collab;
+ mod onboarding_banner;
+ mod plan_chip;
++mod run_configurations;
+ mod update_version;
+ 
+ use crate::application_menu::{ApplicationMenu, show_menus};
+@@ -228,6 +229,7 @@ pub struct TitleBar {
+     update_version: Entity<UpdateVersion>,
+     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
+     _diagnostics_subscription: Option<gpui::Subscription>,
++    run_configurations: run_configurations::RunConfigurations,
+ }
+ 
+ impl Render for TitleBar {
+@@ -400,6 +402,7 @@ impl Render for TitleBar {
+                 .gap_1()
+                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                 .child(self.render_call_controls(window, cx))
++                .children(self.render_run_configurations(cx))
+                 .children(self.render_connection_status(status, cx))
+                 .child(self.update_version.clone())
+                 .when(
+@@ -515,14 +518,25 @@ impl TitleBar {
+         if let Some(workspace_entity) = workspace.weak_handle().upgrade() {
+             subscriptions.push(cx.subscribe(
+                 &workspace_entity,
+-                |_, _, event: &workspace::Event, cx| {
+-                    if matches!(event, workspace::Event::WorktreeCreationChanged) {
+-                        cx.notify();
++                |titlebar, _, event: &workspace::Event, cx| match event {
++                    workspace::Event::WorktreeCreationChanged => cx.notify(),
++                    workspace::Event::RunConfigurationSelected { worktree, label } => {
++                        titlebar.select_run_configuration(*worktree, label.clone(), cx);
+                     }
++                    _ => {}
+                 },
+             ));
+         }
+         subscriptions.push(cx.observe_button_layout_changed(window, |_, _, cx| cx.notify()));
++        if let Some(inventory) = project
++            .read(cx)
++            .task_store()
++            .read(cx)
++            .task_inventory()
++            .cloned()
++        {
++            subscriptions.push(cx.observe(&inventory, |_, _, cx| cx.notify()));
++        }
+         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
+             subscriptions.push(cx.subscribe(&trusted_worktrees, |_, _, _, cx| {
+                 cx.notify();
+@@ -553,6 +567,7 @@ impl TitleBar {
+             update_version,
+             screen_share_popover_handle: PopoverMenuHandle::default(),
+             _diagnostics_subscription: None,
++            run_configurations: run_configurations::RunConfigurations::default(),
+         };
+ 
+         this.observe_diagnostics(cx);
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index dd46cb6..8c3882c 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -1581,6 +1581,10 @@ pub enum Event {
+     Activate,
+     PanelAdded(AnyView),
+     WorktreeCreationChanged,
++    RunConfigurationSelected {
++        worktree: WorktreeId,
++        label: String,
++    },
+ }
+ 
+ /// Controls which types of items should be made visible in the project panel
+diff --git a/crates/zed_actions/src/lib.rs b/crates/zed_actions/src/lib.rs
+index a95cd97..4876159 100644
+--- a/crates/zed_actions/src/lib.rs
++++ b/crates/zed_actions/src/lib.rs
+@@ -35,6 +35,28 @@ pub struct ChangeKeybinding {
+     pub action: String,
+ }
+ 
++/// Executes a named task from a specific project's root task file.
++#[derive(PartialEq, Clone, Default, Action, JsonSchema, Serialize, Deserialize)]
++#[action(namespace = task, no_json, no_register)]
++pub struct RunProjectConfiguration {
++    pub worktree: usize,
++    pub label: String,
++}
++
++#[derive(PartialEq, Clone, Default, Action, JsonSchema, Serialize, Deserialize)]
++#[action(namespace = task, no_json, no_register)]
++pub struct EditProjectRunConfigurations {
++    pub worktree: usize,
++    pub selected: Option<String>,
++}
++
++#[derive(PartialEq, Clone, Default, Action, JsonSchema, Serialize, Deserialize)]
++#[action(namespace = task, no_json, no_register)]
++pub struct RunProjectFile {
++    pub worktree: usize,
++    pub path: PathBuf,
++}
++
+ actions!(
+     zed,
+     [

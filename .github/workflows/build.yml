@@ -1,0 +1,355 @@
+# Reusable: build the Zevi bundle for a Zed tag and run every check.
+#
+# Jobs: unit (updater tests, shellcheck, actionlint), bundle (ubuntu:20.04
+# container = glibc of the upstream Linux release), cargo-tests (crates touched
+# by the patches) and gui-smoke (Xvfb + lavapipe). Callers release only if all
+# of them succeed. Artifacts: <artifact>-bundle, <artifact>-logs-*.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      zed-tag:
+        description: Upstream Zed tag (vX.Y.Z)
+        type: string
+        required: true
+      ref:
+        description: "Commit of this repository to build (default: the triggering commit)"
+        type: string
+        required: false
+        default: ''
+      patches-artifact:
+        description: Artifact with ported patches overriding patches/
+        type: string
+        required: false
+        default: ''
+      artifact:
+        description: Prefix of the produced artifact names
+        type: string
+        required: true
+    outputs:
+      bundle-artifact:
+        description: Name of the artifact with the release files
+        value: ${{ jobs.bundle.outputs.artifact }}
+      revision:
+        description: Revision identifier of the built sources
+        value: ${{ jobs.bundle.outputs.revision }}
+
+permissions: {}
+
+env:
+  ZED_TAG: ${{ inputs.zed-tag }}
+  # Same layout in every container job: everything heavy lives on /mnt.
+  CARGO_HOME: /mnt/zevi/cargo
+  RUSTUP_HOME: /mnt/zevi/rustup
+  XDG_CACHE_HOME: /mnt/zevi/cache
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Use ported patches
+        if: inputs.patches-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.patches-artifact }}
+          path: patches
+      - name: Updater, installer and port-agent tests
+        run: python3 -m unittest discover -s tests -v
+      - name: shellcheck and actionlint
+        run: |
+          pipx install shellcheck-py
+          pipx install actionlint-py
+          scripts/lint
+
+  bundle:
+    runs-on: ubuntu-24.04
+    # Upstream builds its Linux release on Ubuntu 20.04 (glibc 2.31) with
+    # clang-18; GitHub no longer offers 20.04 runners, so use the container.
+    container:
+      image: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+      # Host directories mounted only to delete them (frees ~25 GB on /),
+      # and the large /mnt disk for target/, CARGO_HOME and RUSTUP_HOME.
+      options: >-
+        -v /usr/share/dotnet:/host-free/dotnet
+        -v /usr/local/lib/android:/host-free/android
+        -v /opt/ghc:/host-free/ghc
+        -v /usr/local/.ghcup:/host-free/ghcup
+        -v /opt/hostedtoolcache:/host-free/toolcache
+        -v /mnt:/mnt
+    permissions:
+      contents: read
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact: ${{ steps.dist.outputs.artifact }}
+      revision: ${{ steps.env.outputs.revision }}
+    env:
+      ZEVI_TARGET_DIR: /mnt/zevi/target
+      # Upstream uses thin LTO and limited debug info on 32 cores; on a
+      # 4-core hosted runner that risks the 6 h job limit. Debug info is only
+      # needed for Sentry, which is skipped. Override with repository variables.
+      CARGO_PROFILE_RELEASE_LTO: ${{ vars.ZEVI_RELEASE_LTO || 'false' }}
+      CARGO_PROFILE_RELEASE_DEBUG: ${{ vars.ZEVI_RELEASE_DEBUG || '0' }}
+      TARGET_CACHE_MAX_MB: ${{ vars.ZEVI_TARGET_CACHE_MAX_MB || '7000' }}
+    steps:
+      - name: Free disk space on the host
+        run: |
+          rm -rf /host-free/*/* || true
+          df -h / /mnt
+      - name: Base tools and the unprivileged build account
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates git curl zstd procps
+          # The workspace belongs to the runner user, the container runs as root.
+          git config --global --add safe.directory '*'
+          mkdir -p /mnt/zevi/logs /mnt/zevi/out
+          # Patch code (build scripts, proc macros, the built binaries) runs
+          # as this account via scripts/run-isolated: no access to the step
+          # environment or root's processes.
+          useradd --create-home --shell /bin/bash zevibuild
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - id: env
+        uses: ./.github/actions/zed-env
+        with:
+          zed-tag: ${{ inputs.zed-tag }}
+          patches-artifact: ${{ inputs.patches-artifact }}
+      # Trusted builds (no port artifact) only; port builds use no cache.
+      - name: Restore build cache
+        id: target-cache
+        if: inputs.patches-artifact == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /mnt/zevi/target
+          key: zevi-main-target-v3-${{ inputs.zed-tag }}-${{ steps.env.outputs.revision }}
+          restore-keys: |
+            zevi-main-target-v3-${{ inputs.zed-tag }}-
+            zevi-main-target-v3-
+      - name: Build bundle (scripts/build-release -> upstream script/bundle-linux)
+        run: |
+          set -o pipefail
+          chown -R zevibuild: /mnt/zevi
+          CARGO_BUILD_JOBS=$(nproc)
+          export CARGO_BUILD_JOBS
+          scripts/run-isolated zevibuild -- scripts/build-release "$ZED_TAG" /mnt/zevi/out/zevi.app 2>&1 |
+            tee /mnt/zevi/logs/bundle.log
+      - name: Package release files
+        id: dist
+        env:
+          REVISION: ${{ steps.env.outputs.revision }}
+          ARTIFACT: ${{ inputs.artifact }}-bundle
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          clis=(/mnt/zevi/out/zevi.app/bin/*)
+          version_line=$(scripts/run-isolated zevibuild -- "${clis[0]}" --version)
+          zed_commit=$(grep -oE '\b[0-9a-f]{40}\b' <<<"$version_line" | head -n1)
+          epoch=$(git log -1 --format=%ct)
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+            -C /mnt/zevi/out -czf dist/zevi-linux-x86_64.tar.gz zevi.app
+          jq -n --arg tag "$ZED_TAG" --arg commit "$zed_commit" --arg revision "$REVISION" \
+            --arg source "$(git rev-parse HEAD)" --arg version "$version_line" \
+            --arg lto "$CARGO_PROFILE_RELEASE_LTO" \
+            --argjson patches "$(cd patches && mapfile -t names < <(grep -vE '^[[:space:]]*(#|$)' series) &&
+              sha256sum "${names[@]}" | jq -R 'split("  ") | {name: .[1], sha256: .[0]}' | jq -s .)" \
+            '{zed_tag: $tag, zed_commit: $commit, revision: $revision, source_commit: $source,
+              version: $version, cargo_release_lto: $lto, patches: $patches}' > dist/zevi-build-info.json
+          (cd dist && sha256sum zevi-linux-x86_64.tar.gz zevi-build-info.json > SHA256SUMS)
+          cat dist/zevi-build-info.json dist/SHA256SUMS
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+      - name: Stop leftover processes of the build account
+        if: always()
+        run: scripts/stop-user zevibuild
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact }}-bundle
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload bundle log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact }}-logs-bundle
+          path: /mnt/zevi/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Trim build cache
+        id: trim
+        if: success() && inputs.patches-artifact == '' && steps.target-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Keep compiled dependencies, drop final binaries and debug files.
+          find /mnt/zevi/target -path '*/release/incremental' -prune -exec rm -rf {} +
+          find /mnt/zevi/target -maxdepth 3 -type f \( -name '*.dbg' -o -name '*.tar.gz' -o -name '*.gz' \) -delete
+          size=$(du -sm /mnt/zevi/target | cut -f1)
+          echo "target is ${size} MB (limit ${TARGET_CACHE_MAX_MB} MB)"
+          if (( size <= TARGET_CACHE_MAX_MB )); then echo "save=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Save build cache
+        if: steps.trim.outputs.save == 'true' && inputs.patches-artifact == ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /mnt/zevi/target
+          key: zevi-main-target-v3-${{ inputs.zed-tag }}-${{ steps.env.outputs.revision }}
+      - name: Save Cargo registry (trusted builds only)
+        if: success() && inputs.patches-artifact == '' && steps.env.outputs.registry-cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /mnt/zevi/cargo/registry/index
+            /mnt/zevi/cargo/registry/cache
+            /mnt/zevi/cargo/git/db
+          key: ${{ steps.env.outputs.registry-cache-key }}
+
+  cargo-tests:
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214
+      options: >-
+        -v /usr/share/dotnet:/host-free/dotnet
+        -v /usr/local/lib/android:/host-free/android
+        -v /opt/ghc:/host-free/ghc
+        -v /usr/local/.ghcup:/host-free/ghcup
+        -v /opt/hostedtoolcache:/host-free/toolcache
+        -v /mnt:/mnt
+    permissions:
+      contents: read
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TARGET_DIR: /mnt/zevi/target-tests
+      CC: clang-18
+      CXX: clang++-18
+    steps:
+      - name: Free disk space on the host
+        run: |
+          rm -rf /host-free/*/* || true
+          df -h / /mnt
+      - name: Base tools and the unprivileged build account
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates git curl zstd procps
+          # The workspace belongs to the runner user, the container runs as root.
+          git config --global --add safe.directory '*'
+          mkdir -p /mnt/zevi/logs
+          useradd --create-home --shell /bin/bash zevibuild
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - id: env
+        uses: ./.github/actions/zed-env
+        with:
+          zed-tag: ${{ inputs.zed-tag }}
+          patches-artifact: ${{ inputs.patches-artifact }}
+      - name: Apply the patch series
+        run: scripts/apply-patches "$ZED_TAG" /mnt/zevi/src
+      # The Python runner tests have a uv case that is skipped without uv.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.15'
+      - name: cargo test and clippy of the patched crates (scripts/ci-tests)
+        run: |
+          set -o pipefail
+          # uv must be reachable for the unprivileged account.
+          install -m 0755 "$(command -v uv)" /usr/local/bin/uv
+          chown -R zevibuild: /mnt/zevi
+          scripts/run-isolated zevibuild -- scripts/ci-tests /mnt/zevi/src 2>&1 | tee /mnt/zevi/logs/cargo-tests.log
+      - name: Stop leftover processes of the build account
+        if: always()
+        run: scripts/stop-user zevibuild
+      - name: Save Cargo registry (trusted builds only)
+        if: success() && inputs.patches-artifact == '' && steps.env.outputs.registry-cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /mnt/zevi/cargo/registry/index
+            /mnt/zevi/cargo/registry/cache
+            /mnt/zevi/cargo/git/db
+          key: ${{ steps.env.outputs.registry-cache-key }}
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact }}-logs-cargo-tests
+          path: /mnt/zevi/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gui-smoke:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      SMOKE: /tmp/zevi-smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.bundle.outputs.artifact }}
+          path: dist
+      - name: Install Xvfb, xdotool, ImageMagick and Mesa (lavapipe)
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            xvfb xdotool imagemagick mesa-vulkan-drivers libvulkan1 libegl1 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libfontconfig1 libwayland-client0 libasound2t64
+      # The editor under test is built from (possibly agent-written) patches:
+      # it runs as an account without sudo that cannot read the runner's
+      # home, environment or process memory (tokens).
+      - name: Unpack bundle for the smoke-test account
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          sudo useradd --create-home --shell /bin/bash zevismoke
+          chmod o-rwx "$HOME"
+          sudo install -d -o zevismoke -m 0755 "$SMOKE" "$SMOKE/app" "$SMOKE/bin"
+          sudo install -m 0755 scripts/gui-smoke scripts/stop-user "$SMOKE/bin/"
+          sudo tar -xzf dist/zevi-linux-x86_64.tar.gz -C "$SMOKE/app"
+          sudo chown -R zevismoke: "$SMOKE/app"
+      - name: Window appears and the editor stays alive
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          ZED_ALLOW_EMULATED_GPU: '1'
+        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 30 --artifacts "$SMOKE/smoke" "$SMOKE/app/zevi.app"
+      - name: Run File from the project panel
+        # Passed 10/10 locally; blocking only once proven on hosted runners
+        # (set the repository variable ZEVI_SMOKE_RUN_FILE=required).
+        continue-on-error: ${{ vars.ZEVI_SMOKE_RUN_FILE != 'required' }}
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          ZED_ALLOW_EMULATED_GPU: '1'
+        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 5 --run-file --artifacts "$SMOKE/smoke-run-file" "$SMOKE/app/zevi.app"
+      - name: Stop leftover processes of the smoke-test account
+        if: always()
+        run: sudo "$SMOKE/bin/stop-user" zevismoke
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact }}-logs-gui-smoke
+          path: |
+            /tmp/zevi-smoke/smoke
+            /tmp/zevi-smoke/smoke-run-file
+          if-no-files-found: ignore
+          retention-days: 14

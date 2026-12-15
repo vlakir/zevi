@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""Port patches that no longer apply to a new Zed tag with an AI agent.
+
+For every patch of the series that fails to apply, models from the priority
+list (``--models`` or $PORT_AGENT_MODELS, e.g. "openai/gpt-x anthropic/claude-y
+plusvibe/z") are tried in order. Each attempt gets a fresh copy of upstream
+Zed with the earlier patches applied (without .git), a fresh HOME, and runs
+OpenCode non-interactively (``opencode run``) with docs/PORTING.md and only its
+own provider's key. The result is validated cheaply: the patch regenerated in
+a clean copy must apply in series, must not contain a credential, and
+``cargo metadata --locked`` plus ``cargo check`` of the touched crates must
+succeed. A model whose key is missing is skipped with a notice; agent errors
+(rate limits, quota, 5xx, timeouts) and failed validations move on to the
+next model. Successful ports are written to patches/ of this checkout.
+
+Isolation (CI, --agent-user): the agent and every command that executes code
+it wrote (cargo build scripts, proc macros) run as a separate account with
+`env -i` and no provider keys except, for the agent itself, its own key,
+which is handed over on stdin. Keys come from --keys-file (readable only by
+the runner) or the environment and are removed from this process's
+environment at start. Logs and reports are redacted.
+
+Exit codes: 0 all patches apply (ported or already fine), 1 error,
+2 usage, 4 no model could port a patch.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parent.parent
+APPLY = REPO / "scripts" / "apply-patches"
+PORTING = REPO / "docs" / "PORTING.md"
+# Provider prefix of a model reference -> environment variables with its key.
+PROVIDER_KEYS = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "claude-agent": ("CLAUDE_CODE_OAUTH_TOKEN",),
+    "plusvibe": ("PLUSVIBE_API_KEY",),
+}
+KEY_NAMES = sorted({name for names in PROVIDER_KEYS.values() for name in names})
+MODEL = re.compile(r"([a-z0-9-]+)/([A-Za-z0-9._:/#-]+)")
+# Toolchain and CI are upstream's; the branding icons come from branding/.
+FORBIDDEN = re.compile(
+    r"^(rust-toolchain(\.toml)?$|\.cargo/|\.github/|\.zevi-port/|crates/zed/resources/[^/]+\.png$)"
+)
+TRANSIENT = re.compile(
+    r"\b(429|5\d\d)\b|rate.?limit|quota|overloaded|insufficient_quota|capacity|"
+    r"timed? ?out|ECONNRESET|temporarily unavailable",
+    re.IGNORECASE,
+)
+# git never runs repository-controlled helpers on our behalf (diffs also use
+# --no-ext-diff/--no-textconv).
+GIT = [
+    "git", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
+    "-c", "core.pager=cat", "-c", "protocol.file.allow=always",
+]
+# Hands the key over on stdin so it never appears in argv or a parent's env.
+KEY_WRAPPER = 'IFS= read -r value && export "$0=$value" && unset value && exec "$@"'
+REDACTED = "***REDACTED***"
+LOG_TAIL = 400
+
+
+class PortError(Exception):
+    pass
+
+
+def log(message):
+    print(f"port-agent: {message}", file=sys.stderr, flush=True)
+
+
+def notice(message):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::notice title=port-agent::{message}", flush=True)
+    log(message)
+
+
+# Replaced by the Porter with the key redaction, so that nothing written to a
+# log file ever contains a key, even if the job is cancelled mid-way.
+REDACT = [lambda text: text]
+
+
+def run(args, *, cwd=None, env=None, check=True, timeout=None, output=None):
+    """Run a command; return (returncode, combined output)."""
+    result = subprocess.run(
+        [str(arg) for arg in args],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if output is not None:
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write(REDACT[0](
+                f"$ {' '.join(str(a) for a in args)}\n{result.stdout}\n[exit {result.returncode}]\n"))
+    if check and result.returncode != 0:
+        tail = "\n".join(result.stdout.splitlines()[-40:])
+        raise PortError(f"{' '.join(str(a) for a in args[:3])} failed ({result.returncode}):\n{tail}")
+    return result.returncode, result.stdout
+
+
+def load_secrets(keys_file):
+    """Provider keys from the runner-only file and/or the environment.
+
+    The names are removed from os.environ so that no child process (git,
+    apply-patches, cargo, ...) inherits them.
+    """
+    secrets = {}
+    if keys_file:
+        path = Path(keys_file)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PortError(f"{path} must be a regular file readable only by its owner")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, sep, value = line.partition("=")
+            if sep and name in KEY_NAMES and value:
+                secrets[name] = value
+    for name in KEY_NAMES:
+        value = os.environ.pop(name, "")
+        if value and name not in secrets:
+            secrets[name] = value
+    return secrets
+
+
+class Redactor:
+    def __init__(self, secrets):
+        # Short values would redact ordinary text; real keys are long.
+        self.values = sorted({v for v in secrets.values() if len(v) >= 8}, key=len, reverse=True)
+
+    def text(self, text):
+        for value in self.values:
+            text = text.replace(value, REDACTED)
+        return text
+
+    def contains(self, text):
+        return any(value in text for value in self.values)
+
+    def file(self, path):
+        try:
+            data = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        cleaned = self.text(data)
+        if cleaned != data:
+            path.write_text(cleaned, encoding="utf-8")
+
+    def tree(self, root):
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    self.file(path)
+        elif root.is_file():
+            self.file(root)
+
+
+def read_report(path):
+    values = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                values[key] = value
+    return values
+
+
+def series_names(patches):
+    names = []
+    for line in (patches / "series").read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            names.append(line)
+    return names
+
+
+def apply_series(tag, target, patches_dir, until=None):
+    """Return the apply-patches report (status=ok or patch-failed)."""
+    report = target.with_name(target.name + ".report")
+    args = [APPLY, "--patches-dir", patches_dir, "--report", report]
+    if until:
+        args += ["--until", until]
+    code, out = run([*args, tag, target], check=False, timeout=3600)
+    values = read_report(report)
+    if code not in (0, 3) or values.get("status") not in ("ok", "patch-failed"):
+        raise PortError(f"apply-patches failed ({code}):\n{out[-4000:]}")
+    values["output"] = out
+    return values
+
+
+def tail_file(path, lines=LOG_TAIL):
+    text = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(text[-lines:]) + "\n"
+
+
+def copy_without_git(source, target):
+    """Copy a working tree without its top-level .git directory."""
+    def ignore(directory, names):
+        return [".git"] if Path(directory) == source else []
+    shutil.copytree(source, target, symlinks=True, ignore=ignore)
+
+
+def git_entries(root):
+    """Paths named .git anywhere in a tree (nested repositories, gitdir files)."""
+    found = []
+    for directory, dirs, files in os.walk(root):
+        for name in dirs + files:
+            if name == ".git":
+                found.append(os.path.relpath(os.path.join(directory, name), root))
+        dirs[:] = [d for d in dirs if d != ".git"]
+    return sorted(found)
+
+
+def opencode_config(models):
+    """OpenCode configuration: providers for the requested models and permissions."""
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+            {"action": "question", "resource": "*", "effect": "deny"},
+            {"action": "shell", "resource": "git push *", "effect": "deny"},
+            {"action": "shell", "resource": "git commit *", "effect": "deny"},
+            {"action": "shell", "resource": "gh *", "effect": "deny"},
+            {"action": "shell", "resource": "sudo *", "effect": "deny"},
+            {"action": "edit", "resource": "*/.github/*", "effect": "deny"},
+            {"action": "edit", "resource": "*/rust-toolchain*", "effect": "deny"},
+        ],
+    }
+    plusvibe = sorted({name for provider, name in models if provider == "plusvibe"})
+    if plusvibe:
+        base_url = os.environ.get("PLUSVIBE_BASE_URL", "").strip()
+        if not base_url.startswith("https://"):
+            raise PortError("PLUSVIBE_BASE_URL (an https:// OpenAI-compatible endpoint) is required for plusvibe models")
+        config["providers"] = {
+            "plusvibe": {
+                "name": "PlusVibe",
+                "env": ["PLUSVIBE_API_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": base_url},
+                "models": {name: {} for name in plusvibe},
+            }
+        }
+    return config
+
+
+def touched_crates(source, patch_text):
+    crates = set()
+    for match in re.finditer(r"^\+\+\+ b/crates/([^/\s]+)/", patch_text, re.MULTILINE):
+        manifest = source / "crates" / match.group(1) / "Cargo.toml"
+        if manifest.is_file():
+            found = re.search(
+                r'^\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
+                manifest.read_text(encoding="utf-8"),
+                re.MULTILINE | re.DOTALL,
+            )
+            if found:
+                crates.add(found.group(1))
+    return sorted(crates)
+
+
+class Porter:
+    def __init__(self, args, secrets):
+        self.args = args
+        self.tag = args.tag
+        self.secrets = secrets
+        self.redactor = Redactor(secrets)
+        REDACT[0] = self.redactor.text
+        self.work = Path(args.workdir).resolve()
+        self.patches = (REPO / "patches").resolve()
+        self.logs = self.work / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.attempts = []
+        self.counter = 0
+        self.user = args.agent_user
+        text = args.models if args.models is not None else os.environ.get("PORT_AGENT_MODELS", "")
+        models = []
+        for item in text.split():
+            match = MODEL.fullmatch(item)
+            if not match:
+                raise PortError(f"invalid model reference {item!r} (expected provider/model)")
+            models.append((match.group(1), match.group(2)))
+        if not models:
+            raise PortError("no models: set PORT_AGENT_MODELS or pass --models")
+        if args.start_after:
+            names = [f"{p}/{m}" for p, m in models]
+            if args.start_after not in names:
+                raise PortError(f"--start-after model {args.start_after!r} is not in the list")
+            models = models[names.index(args.start_after) + 1:]
+            if not models:
+                raise PortError(f"no models left after {args.start_after}")
+        self.models = models
+        self.failure_logs = [Path(p) for p in args.failure_log]
+        # Cargo state used by code the agent wrote: separate from the runner's
+        # and recreated empty for every agent run and every validation, so
+        # one attempt cannot leave anything (sources, build outputs) behind
+        # for the next.
+        self.agent_cargo_home = Path(args.agent_cargo_home or self.work / "agent-cargo").resolve()
+        self.agent_target = Path(args.target_dir or self.work / "agent-target").resolve()
+
+    def reset_cargo_dirs(self):
+        for path in (self.agent_cargo_home, self.agent_target):
+            if self.user:
+                self.sudo("rm", "-rf", "--", path)
+            else:
+                shutil.rmtree(path, ignore_errors=True)
+            self.agent_directory(path)
+
+    # -- accounts ----------------------------------------------------------------
+
+    def sudo(self, *args, check=True):
+        return run(["sudo", "-n", *args], check=check)
+
+    def agent_directory(self, path):
+        """A directory owned by the agent account (or by us without one)."""
+        if self.user:
+            self.sudo("install", "-d", "-o", self.user, "-m", "0700", path)
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+
+    def as_agent(self, env, command):
+        """Command prefix running `command` with exactly `env` (as the agent account if any)."""
+        assignments = [f"{name}={value}" for name, value in env.items()]
+        prefix = ["sudo", "-n", "-u", self.user, "--"] if self.user else []
+        return [*prefix, "env", "-i", *assignments, *[str(c) for c in command]]
+
+    def base_env(self, home):
+        env = {
+            "PATH": os.environ.get("PORT_AGENT_PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(home),
+            "TMPDIR": f"{home}/tmp",
+            "LANG": "C.UTF-8",
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+            "XDG_CONFIG_HOME": f"{home}/.config",
+            "XDG_DATA_HOME": f"{home}/.local/share",
+            "XDG_STATE_HOME": f"{home}/.local/state",
+            "XDG_CACHE_HOME": f"{home}/.cache",
+            "CARGO_HOME": str(self.agent_cargo_home),
+            "CARGO_TARGET_DIR": str(self.agent_target),
+        }
+        for name in ["RUSTUP_HOME", *self.args.pass_env]:
+            if name in os.environ and name not in KEY_NAMES:
+                env[name] = os.environ[name]
+        return env
+
+    def fresh_home(self, path):
+        self.agent_directory(path)
+        if self.user:
+            self.sudo("-u", self.user, "--", "mkdir", "-p", f"{path}/tmp")
+        else:
+            (path / "tmp").mkdir(exist_ok=True)
+        return path
+
+    def cleanup_agent(self, home):
+        """Kill the agent's processes and delete its HOME and temporary files."""
+        if self.user:
+            # kill -1 as the agent reaches every process it owns (including
+            # ones that re-parented or forked meanwhile); repeat until none is
+            # left, a bounded number of times.
+            for _ in range(10):
+                self.sudo("-u", self.user, "--", "kill", "-KILL", "-1", check=False)
+                code, _ = self.sudo("pgrep", "-u", self.user, check=False)
+                if code != 0:
+                    break
+            else:
+                raise PortError(f"processes of {self.user} survive kill -KILL -1")
+            for tmp in ("/tmp", "/var/tmp", "/dev/shm"):
+                self.sudo("find", tmp, "-xdev", "-mindepth", "1", "-user", self.user, "-delete", check=False)
+            self.sudo("rm", "-rf", "--", home, check=False)
+        else:
+            shutil.rmtree(home, ignore_errors=True)
+
+    # -- agent ------------------------------------------------------------------
+
+    def run_agent(self, model, key_name, tree, context, prompt, log_path, home):
+        self.reset_cargo_dirs()
+        if self.user:
+            self.sudo("chown", "-R", f"{self.user}:", tree)
+            run(["chmod", "-R", "a+rX", context])
+        env = self.base_env(home)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config(self.models))
+        command = self.as_agent(env, [
+            "sh", "-c", KEY_WRAPPER, key_name,
+            self.args.opencode, "run", "--standalone", "--auto", "--archived",
+            "--format", "json", "--model", model, "--title", f"zevi port {self.tag}",
+            "--file", context / "PORTING.md", prompt,
+        ])
+        started = time.monotonic()
+        timeout = self.args.attempt_timeout
+        try:
+            # Output is redacted line by line as it is written.
+            with open(log_path, "w", encoding="utf-8") as stream, subprocess.Popen(
+                ["timeout", "--kill-after=30", str(timeout), *command],
+                cwd=tree,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            ) as process:
+                process.stdin.write(self.secrets[key_name] + "\n")
+                process.stdin.close()
+                for line in process.stdout:
+                    stream.write(self.redactor.text(line))
+                    stream.flush()
+                try:
+                    code = process.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    code = 124
+        finally:
+            self.cleanup_agent(home)
+            if self.user:
+                self.sudo("chown", "-R", f"{os.getuid()}:{os.getgid()}", tree)
+            self.redactor.file(log_path)
+        return code, time.monotonic() - started
+
+    # -- validation ------------------------------------------------------------
+
+    def regenerate(self, base, tree, attempt_dir, base_head, original, name):
+        """Turn the agent's tree into the new patch text, in a clean copy of base.
+
+        The agent never had a .git directory; git runs only in a repository
+        this process created, with repository helpers disabled.
+        """
+        nested = git_entries(tree)
+        if nested:
+            raise PortError(f"the agent created git metadata: {', '.join(nested[:5])}")
+        clean = attempt_dir / "regen"
+        run(["cp", "-a", base, clean])
+        run(["rsync", "-a", "--delete", "--no-specials", "--no-devices", "--exclude=/.git",
+             f"{tree}/", f"{clean}/"])
+        git = [*GIT, "-C", clean]
+        run([*git, "add", "-A", "--", "."])
+        _, changed = run([*git, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", base_head])
+        files = [line for line in changed.splitlines() if line]
+        if not files:
+            raise PortError("the agent made no changes")
+        bad = [path for path in files if FORBIDDEN.match(path)]
+        if bad:
+            raise PortError(f"the agent changed forbidden paths: {', '.join(bad)}")
+        original_text = original.read_text(encoding="utf-8", errors="replace")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(attempt_dir), "LC_ALL": "C",
+            "GIT_COMMITTER_NAME": "Zevi port agent", "GIT_COMMITTER_EMAIL": "zevi-port@invalid",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        if original_text.startswith("From "):
+            # Keep the format-patch envelope: author, date, subject and message.
+            info = attempt_dir / f"{name}.info"
+            message = attempt_dir / f"{name}.msg"
+            with open(original, "rb") as source, open(info, "wb") as target:
+                subprocess.run([*GIT, "mailinfo", str(message), os.devnull],
+                               stdin=source, stdout=target, check=True, env=env)
+            fields = dict(
+                line.split(": ", 1) for line in info.read_text(encoding="utf-8").splitlines() if ": " in line
+            )
+            env.update({
+                "GIT_AUTHOR_NAME": fields.get("Author", "Zevi"),
+                "GIT_AUTHOR_EMAIL": fields.get("Email", "zevi@invalid"),
+                "GIT_AUTHOR_DATE": fields.get("Date", ""),
+            })
+            body = message.read_text(encoding="utf-8").strip()
+            subject = fields.get("Subject", name)
+            text = subject + ("\n\n" + body if body else "")
+            run([*git, "reset", "-q", "--soft", base_head], env=env)
+            run([*git, "commit", "-q", "--no-verify", "-m", text], env=env)
+            _, patch = run([*git, "format-patch", "--no-ext-diff", "--no-textconv", "-1", "--binary", "--stdout",
+                              "--no-signature", "HEAD"], env=env)
+        else:
+            _, patch = run([*git, "diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", base_head], env=env)
+        if self.redactor.contains(patch):
+            raise PortError("the regenerated patch contains a provider credential")
+        return patch, files
+
+    def cargo(self, check_tree, args, log_path, timeout, home):
+        env = self.base_env(home)
+        env["CARGO_TERM_COLOR"] = "never"
+        code, out = run(self.as_agent(env, ["cargo", *args]), cwd=check_tree,
+                        env={"PATH": "/usr/local/bin:/usr/bin:/bin"}, check=False, timeout=timeout,
+                        output=log_path)
+        return code, out
+
+    def validate(self, name, patch_text, attempt_dir):
+        candidate = attempt_dir / "patches"
+        shutil.copytree(self.patches, candidate)
+        (candidate / name).write_text(patch_text, encoding="utf-8")
+        check_tree = attempt_dir / "check"
+        values = apply_series(self.tag, check_tree, candidate)
+        if values["status"] == "patch-failed" and values.get("failed_patch") == name:
+            raise PortError(f"the regenerated patch does not apply:\n{values['output'][-3000:]}")
+        names = series_names(self.patches)
+        if values["status"] == "patch-failed" and names.index(values["failed_patch"]) < names.index(name):
+            raise PortError(f"an earlier patch fails: {values['failed_patch']}")
+        # apply-patches stops at the first failure; later patches are ported
+        # in the next round, so the check tree holds everything up to `name`.
+        if self.args.skip_cargo:
+            return candidate / name
+        validation_log = self.logs / f"{attempt_dir.name}-validation.log"
+        # Build scripts and proc macros are the agent's code: run cargo as the
+        # agent, without keys, on a read-only check tree.
+        run(["chmod", "-R", "a+rX", attempt_dir])
+        self.reset_cargo_dirs()
+        home = self.fresh_home(attempt_dir / "cargo-home")
+        try:
+            code, _ = self.cargo(check_tree, ["metadata", "--locked", "--format-version", "1"],
+                                 validation_log, 1800, home)
+            if code != 0:
+                raise PortError("cargo metadata --locked failed (see validation log)")
+            # Every crate the series touches up to this patch (e.g. zed, cli,
+            # release_channel and paths for the branding).
+            names = series_names(candidate)
+            series_text = "".join(
+                (candidate / patch).read_text(encoding="utf-8", errors="replace")
+                for patch in names[: names.index(name) + 1]
+            )
+            crates = touched_crates(check_tree, series_text)
+            if crates:
+                packages = [arg for crate in crates for arg in ("--package", crate)]
+                code, out = self.cargo(check_tree, ["check", "--locked", *packages], validation_log,
+                                       self.args.check_timeout, home)
+                if code != 0:
+                    errors = [line for line in out.splitlines() if line.startswith("error")][:20]
+                    raise PortError("cargo check failed: " + "; ".join(errors or ["see validation log"]))
+        finally:
+            self.cleanup_agent(home)
+            self.redactor.file(validation_log)
+        return candidate / name
+
+    # -- orchestration ---------------------------------------------------------
+
+    def context(self, name, base, index):
+        context = self.work / f"context-{index:02d}"
+        if context.exists():
+            shutil.rmtree(context)
+        context.mkdir(parents=True)
+        shutil.copy(PORTING, context / "PORTING.md")
+        shutil.copy(self.patches / name, context / f"{name}.orig")
+        _, check = run([*GIT, "-C", base, "apply", "--check", "--verbose", self.patches / name], check=False)
+        (context / "apply-error.txt").write_text(check, encoding="utf-8")
+        for number, path in enumerate(self.failure_logs, 1):
+            if path.is_file():
+                (context / f"failure-{number}.log").write_text(
+                    self.redactor.text(tail_file(path)), encoding="utf-8")
+        return context
+
+    def prompt(self, name, context):
+        failures = sorted(context.glob("failure-*.log"))
+        lines = [
+            f"Port the Zevi patch `{name}` to Zed {self.tag}. Follow the attached PORTING.md exactly.",
+            "The current directory is upstream Zed at that tag with all earlier patches of the series",
+            "already applied (there is no .git directory; do not create one).",
+            f"Original patch: {context / (name + '.orig')}",
+            f"Why it no longer applies: {context / 'apply-error.txt'}",
+        ]
+        if failures:
+            lines.append(
+                "A previous port by another model applied cleanly but the full build or tests failed. "
+                "Fix the cause shown in: " + ", ".join(str(p) for p in failures)
+            )
+        lines += [
+            "Edit the files of the current directory so that it contains the change of the original patch",
+            "adapted to this Zed version, with the same behavior. Do not touch other patches,",
+            "CI workflows, secrets, rust-toolchain or .cargo. Finish with a short summary of what you changed.",
+        ]
+        return "\n".join(lines)
+
+    def port_one(self, name, round_number):
+        base = self.work / f"base-{round_number:02d}"
+        values = apply_series(self.tag, base, self.patches, until=name)
+        if values["status"] != "ok":
+            raise PortError(f"earlier patches do not apply before {name}")
+        base_head = values["head_commit"]
+        context = self.context(name, base, round_number)
+        prompt = self.prompt(name, context)
+        for provider, model_name in self.models:
+            model = f"{provider}/{model_name}"
+            key_name = next((k for k in PROVIDER_KEYS.get(provider, ()) if self.secrets.get(k)), None)
+            record = {"patch": name, "model": model, "outcome": "", "detail": "", "seconds": 0}
+            self.attempts.append(record)
+            if key_name is None:
+                record["outcome"] = "skipped"
+                record["detail"] = "no API key secret for this provider"
+                notice(f"skipping {model}: no secret for provider {provider!r}")
+                continue
+            self.counter += 1
+            attempt_dir = self.work / f"attempt-{self.counter:02d}"
+            tree = attempt_dir / "zed"
+            attempt_dir.mkdir(parents=True)
+            copy_without_git(base, tree)
+            home = self.fresh_home(attempt_dir / "home")
+            agent_log = self.logs / f"attempt-{self.counter:02d}-{provider}.log"
+            log(f"{name}: attempt {self.counter} with {model}")
+            code, seconds = self.run_agent(model, key_name, tree, context, prompt, agent_log, home)
+            record["seconds"] = round(seconds)
+            record["log"] = agent_log.name
+            if code != 0:
+                text = agent_log.read_text(encoding="utf-8", errors="replace")
+                if code in (124, 137):
+                    record["outcome"] = "timeout"
+                elif TRANSIENT.search(text[-20000:]):
+                    record["outcome"] = "provider-error"
+                else:
+                    record["outcome"] = "agent-error"
+                record["detail"] = f"exit {code}"
+                log(f"{name}: {model} failed: {record['outcome']} ({record['detail']})")
+                continue
+            try:
+                patch_text, files = self.regenerate(base, tree, attempt_dir, base_head, self.patches / name, name)
+                ported = self.validate(name, patch_text, attempt_dir)
+            except (PortError, subprocess.SubprocessError, OSError) as error:
+                message = self.redactor.text(str(error))
+                record["outcome"] = "validation-failed"
+                record["detail"] = message.splitlines()[0][:300]
+                log(f"{name}: {model} validation failed: {message}")
+                continue
+            shutil.copy(ported, self.patches / name)
+            record["outcome"] = "ported"
+            record["detail"] = f"{len(files)} file(s) changed"
+            log(f"{name}: ported by {model}")
+            return model
+        return None
+
+    def run(self):
+        ported = []
+        names = series_names(self.patches)
+        for round_number in range(1, len(names) + 2):
+            check = self.work / f"series-check-{round_number:02d}"
+            values = apply_series(self.tag, check, self.patches)
+            shutil.rmtree(check, ignore_errors=True)
+            if values["status"] == "ok":
+                return ported, True
+            name = values["failed_patch"]
+            if name in [patch for patch, _ in ported]:
+                raise PortError(f"{name} still fails after porting")
+            model = self.port_one(name, round_number)
+            if model is None:
+                return ported, False
+            ported.append((name, model))
+        raise PortError("too many porting rounds")
+
+    def write_report(self, ported, ok):
+        lines = [
+            f"### Patch port to Zed {self.tag}: {'succeeded' if ok else 'FAILED'}",
+            "",
+            "| # | Patch | Model | Outcome | Detail | Time |",
+            "|---|---|---|---|---|---|",
+        ]
+        for number, record in enumerate(self.attempts, 1):
+            lines.append(
+                f"| {number} | `{record['patch']}` | `{record['model']}` | {record['outcome']} "
+                f"| {record['detail'].replace('|', '/')} | {record['seconds']}s |"
+            )
+        if ported:
+            lines += ["", "Ported: " + ", ".join(f"`{patch}` by `{model}`" for patch, model in ported)]
+        text = self.redactor.text("\n".join(lines) + "\n")
+        if self.args.report:
+            Path(self.args.report).write_text(text, encoding="utf-8")
+        (self.work / "attempts.json").write_text(
+            self.redactor.text(json.dumps(self.attempts, indent=2)), encoding="utf-8")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write(text)
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output:
+            last = ported[-1][1] if ported else ""
+            with open(output, "a", encoding="utf-8") as stream:
+                stream.write(f"ok={'true' if ok else 'false'}\n")
+                stream.write(f"model={last}\n")
+                stream.write(f"ported={' '.join(patch for patch, _ in ported)}\n")
+        print(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tag", required=True, help="Zed tag to port to (vX.Y.Z)")
+    parser.add_argument("--models", help="space-separated provider/model list (default: $PORT_AGENT_MODELS)")
+    parser.add_argument("--start-after", help="skip models up to and including this one")
+    parser.add_argument("--failure-log", action="append", default=[], help="build/test log of a previous port")
+    parser.add_argument("--workdir", default=None, help="scratch directory (default: a new temporary one)")
+    parser.add_argument("--report", help="write a Markdown report of all attempts")
+    parser.add_argument("--keys-file", help="NAME=VALUE provider keys, readable only by this user")
+    parser.add_argument("--attempt-timeout", type=int, default=2700, help="seconds per agent run")
+    parser.add_argument("--check-timeout", type=int, default=5400, help="seconds for cargo check")
+    parser.add_argument("--agent-user", help="run the agent and its code as this account via sudo (CI)")
+    parser.add_argument("--pass-env", action="append", default=[], help="extra (non-secret) variable for the agent")
+    parser.add_argument("--opencode", default="opencode", help="OpenCode CLI executable")
+    parser.add_argument("--target-dir", help="CARGO_TARGET_DIR for validation (agent-owned)")
+    parser.add_argument("--agent-cargo-home", help="CARGO_HOME for agent-run cargo (agent-owned)")
+    parser.add_argument("--skip-cargo", action="store_true", help="validate by applying only")
+    args = parser.parse_args()
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag):
+        parser.error("--tag must be a stable Zed tag (vX.Y.Z)")
+    if args.workdir is None:
+        args.workdir = tempfile.mkdtemp(prefix="zevi-port-")
+    redactor = None
+    try:
+        secrets = load_secrets(args.keys_file)
+        redactor = Redactor(secrets)
+        porter = Porter(args, secrets)
+        ported, ok = porter.run()
+        porter.write_report(ported, ok)
+    except (PortError, OSError, subprocess.SubprocessError) as error:
+        message = redactor.text(str(error)) if redactor else str(error)
+        print(f"port-agent: {message}", file=sys.stderr)
+        return 1
+    finally:
+        # Whatever happened, nothing uploaded from the work directory may
+        # contain a key.
+        if redactor:
+            redactor.tree(Path(args.workdir) / "logs")
+            if args.report:
+                redactor.tree(Path(args.report))
+    return 0 if ok else 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

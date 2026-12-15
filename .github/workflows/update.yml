@@ -1,0 +1,432 @@
+# Follow stable Zed releases: apply patches/series, build, test and release.
+#
+#   resolve ──> build ─────────────────────────────────────────┐
+#          └──> port ──> port-build ──(fails)──> port-retry ──> port-retry-build
+#                             └───────────(ok)──────┴──────────> merge ──> release
+#   report-failure: opens (or comments on) one issue per tag when anything fails.
+#
+# Everything happens in this run: pushes and PRs made with GITHUB_TOKEN do not
+# trigger other workflows, so the ported patches are built and released here
+# from the same artifacts that were tested.
+name: update
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Zed tag to build (default: latest stable release)"
+        type: string
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+
+permissions: {}
+
+concurrency:
+  group: zevi-update
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      revision: ${{ steps.revision.outputs.revision }}
+      skip: ${{ steps.revision.outputs.skip }}
+      apply-ok: ${{ steps.apply.outputs.ok }}
+      failed-patch: ${{ steps.apply.outputs.failed_patch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Latest stable Zed release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n $INPUT_TAG ]]; then
+            [[ $INPUT_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid tag: $INPUT_TAG" >&2; exit 1; }
+            release=$(gh api "repos/zed-industries/zed/releases/tags/$INPUT_TAG")
+          else
+            release=$(gh api repos/zed-industries/zed/releases/latest)
+          fi
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<<"$release") ||
+            { echo "not a published stable Zed release" >&2; exit 1; }
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected Zed tag: $tag" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Zed $tag" >> "$GITHUB_STEP_SUMMARY"
+      - name: Skip if this revision is already released (or already failed)
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          revision=$(scripts/revision-id "$TAG")
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select((.body // \"\") | contains(\"zevi-revision: $revision\")) | .tag_name")
+          skip=false
+          if [[ -n $released ]]; then
+            echo "Revision $revision is already released as $released." >> "$GITHUB_STEP_SUMMARY"
+            skip=true
+          elif [[ $EVENT == schedule ]]; then
+            # A known failure of this exact revision is retried by the cron at
+            # most once a day (the issue is updated on every failure); a new
+            # commit (new revision) or a manual run retries immediately.
+            last=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+              --search "\"zevi-failed: $TAG $revision\" in:body" --json number,updatedAt \
+              --jq '.[0] | select(.) | "\(.number) \(.updatedAt)"')
+            if [[ -n $last ]]; then
+              age=$(( $(date +%s) - $(date -d "${last#* }" +%s) ))
+              if (( age < 20 * 3600 )); then
+                echo "Revision $revision failed for $TAG less than a day ago (issue #${last%% *}); skipping." >> "$GITHUB_STEP_SUMMARY"
+                skip=true
+              fi
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+      - name: Apply the patch series
+        id: apply
+        if: steps.revision.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -uo pipefail
+          scripts/apply-patches --report "$RUNNER_TEMP/apply.report" "$TAG" "$RUNNER_TEMP/src"
+          status=$?
+          case $status in
+            0) echo "ok=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "ok=false" >> "$GITHUB_OUTPUT"
+               grep '^failed_patch=' "$RUNNER_TEMP/apply.report" >> "$GITHUB_OUTPUT"
+               echo "Patch $(sed -n 's/^failed_patch=//p' "$RUNNER_TEMP/apply.report") does not apply to $TAG; porting." >> "$GITHUB_STEP_SUMMARY" ;;
+            *) exit "$status" ;;
+          esac
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.apply-ok == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      zed-tag: ${{ needs.resolve.outputs.tag }}
+      artifact: direct
+
+  port:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true' && needs.resolve.outputs.apply-ok == 'false'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/port.yml
+    with:
+      zed-tag: ${{ needs.resolve.outputs.tag }}
+      name: port1
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PLUSVIBE_API_KEY: ${{ secrets.PLUSVIBE_API_KEY }}
+
+  port-build:
+    needs: [resolve, port]
+    if: needs.port.outputs.ok == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      zed-tag: ${{ needs.resolve.outputs.tag }}
+      patches-artifact: ${{ needs.port.outputs.patches-artifact }}
+      artifact: port1
+
+  # One more attempt with the next model, which sees the failure logs.
+  port-retry:
+    needs: [resolve, port, port-build]
+    if: always() && needs.port.outputs.ok == 'true' && needs.port-build.result == 'failure'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/port.yml
+    with:
+      zed-tag: ${{ needs.resolve.outputs.tag }}
+      name: port2
+      start-after: ${{ needs.port.outputs.model }}
+      failure-logs: port1-logs-*
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PLUSVIBE_API_KEY: ${{ secrets.PLUSVIBE_API_KEY }}
+
+  port-retry-build:
+    needs: [resolve, port-retry]
+    if: always() && needs.port-retry.outputs.ok == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      zed-tag: ${{ needs.resolve.outputs.tag }}
+      patches-artifact: ${{ needs.port-retry.outputs.patches-artifact }}
+      artifact: port2
+
+  merge:
+    needs: [resolve, port, port-build, port-retry, port-retry-build]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.port-build.result == 'success' || needs.port-retry-build.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+      bundle-artifact: ${{ steps.pick.outputs.bundle }}
+      revision: ${{ steps.pick.outputs.revision }}
+    steps:
+      - name: Pick the tested port
+        id: pick
+        env:
+          FIRST_OK: ${{ needs.port-build.result == 'success' }}
+          P1: ${{ needs.port.outputs.patches-artifact }}
+          P2: ${{ needs.port-retry.outputs.patches-artifact }}
+          M1: ${{ needs.port.outputs.model }}
+          M2: ${{ needs.port-retry.outputs.model }}
+          B1: ${{ needs.port-build.outputs.bundle-artifact }}
+          B2: ${{ needs.port-retry-build.outputs.bundle-artifact }}
+          R1: ${{ needs.port-build.outputs.revision }}
+          R2: ${{ needs.port-retry-build.outputs.revision }}
+        run: |
+          if [[ $FIRST_OK == true ]]; then
+            printf 'patches=%s\nmodel=%s\nbundle=%s\nrevision=%s\nreport=port1-port-logs\n' "$P1" "$M1" "$B1" "$R1"
+          else
+            printf 'patches=%s\nmodel=%s\nbundle=%s\nrevision=%s\nreport=port2-port-logs\n' "$P2" "$M2" "$B2" "$R2"
+          fi >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.pick.outputs.patches }}
+          path: ${{ runner.temp }}/ported
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.pick.outputs.report }}
+          path: ${{ runner.temp }}/report
+      - name: Commit, open and merge the pull request
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          MODEL: ${{ steps.pick.outputs.model }}
+          REVISION: ${{ steps.pick.outputs.revision }}
+          PORTED: ${{ runner.temp }}/ported
+        run: |
+          set -euo pipefail
+          branch="port/$TAG"
+          # Only patch files are taken from the agent's artifact.
+          rm -f patches/*.patch
+          cp -- "$PORTED"/series patches/series
+          cp -- "$PORTED"/*.patch patches/
+          git add -A patches
+          if git status --porcelain | grep -v '^[MADR]  patches/'; then
+            echo "unexpected changes outside patches/" >&2; exit 1
+          fi
+          # The release must be exactly what was built and tested.
+          [[ $(scripts/revision-id "$TAG") == "$REVISION" ]] ||
+            { echo "main changed since the port was built; not merging" >&2; exit 1; }
+          if git diff --cached --quiet; then
+            echo "The ported patches equal main; nothing to merge." >> "$GITHUB_STEP_SUMMARY"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Port patches to Zed $TAG" -m "Ported automatically by $MODEL (scripts/port-agent); built and tested in run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          git fetch -q origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+          git push --force-with-lease="$branch" origin "HEAD:refs/heads/$branch"
+          report=$(cat "$RUNNER_TEMP"/report/port-report.md 2>/dev/null || echo "(no report)")
+          body=$(printf '%s\n' "Automatic port of the Zevi patches to Zed $TAG by \`$MODEL\`." "" \
+            "Built, tested and released by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." "" "$report")
+          number=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [[ -z $number ]]; then
+            gh pr create --base main --head "$branch" --title "Port patches to Zed $TAG" --body "$body"
+            number=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number')
+          fi
+          gh pr merge "$number" --squash --delete-branch --subject "Port patches to Zed $TAG (#$number)"
+          sha=$(gh pr view "$number" --json mergeCommit --jq .mergeCommit.oid)
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "PR #$number was not merged" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Merged PR #$number as $sha" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: [resolve, build, merge]
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.resolve.outputs.skip != 'true' &&
+      (needs.build.result == 'success' || needs.merge.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 20
+    steps:
+      - name: Select the tested build
+        id: pick
+        env:
+          DIRECT: ${{ needs.build.result == 'success' }}
+          SHA_DIRECT: ${{ github.sha }}
+          SHA_MERGED: ${{ needs.merge.outputs.sha }}
+          B_DIRECT: ${{ needs.build.outputs.bundle-artifact }}
+          B_MERGED: ${{ needs.merge.outputs.bundle-artifact }}
+          R_DIRECT: ${{ needs.build.outputs.revision }}
+          R_MERGED: ${{ needs.merge.outputs.revision }}
+        run: |
+          if [[ $DIRECT == true ]]; then
+            printf 'sha=%s\nbundle=%s\nrevision=%s\n' "$SHA_DIRECT" "$B_DIRECT" "$R_DIRECT"
+          else
+            printf 'sha=%s\nbundle=%s\nrevision=%s\n' "$SHA_MERGED" "$B_MERGED" "$R_MERGED"
+          fi >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pick.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.pick.outputs.bundle }}
+          path: dist
+      - name: Check the build matches this commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BUILT: ${{ steps.pick.outputs.revision }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          revision=$(scripts/revision-id "$TAG")
+          [[ $revision == "$BUILT" && $(jq -r .revision dist/zevi-build-info.json) == "$revision" ]] ||
+            { echo "built revision $BUILT does not match $revision" >&2; exit 1; }
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select((.body // \"\") | contains(\"zevi-revision: $revision\")) | .tag_name" | grep -q .; then
+            echo "revision already released" >&2; exit 1
+          fi
+          # Next N for this Zed tag; "latest" only if it sorts at or above
+          # every existing release (rebuilding an old Zed tag keeps the badge).
+          scripts/release-tag "$TAG" <<<"$tags" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/zevi-linux-x86_64.tar.gz
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          REVISION: ${{ steps.check.outputs.revision }}
+          SHA: ${{ steps.pick.outputs.sha }}
+        run: |
+          set -euo pipefail
+          info=dist/zevi-build-info.json
+          {
+            echo "Zevi = [Zed ${TAG#v}](https://github.com/zed-industries/zed/releases/tag/$TAG) (\`$(jq -r .zed_commit "$info")\`) + patches:"
+            echo
+            jq -r '.patches[] | "- `\(.name)` (sha256 `\(.sha256[0:16])…`)"' "$info"
+            echo
+            echo "Built from \`$SHA\` on Ubuntu 20.04 (glibc 2.31), Cargo release LTO: \`$(jq -r .cargo_release_lto "$info")\`."
+            echo "Verify: \`sha256sum -c SHA256SUMS\` and \`gh attestation verify zevi-linux-x86_64.tar.gz --repo $GITHUB_REPOSITORY\`."
+            echo
+            echo "<!-- zevi-revision: $REVISION -->"
+            echo "Revision: \`zevi-revision: $REVISION\`"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$RELEASE_TAG" dist/zevi-linux-x86_64.tar.gz dist/zevi-build-info.json dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "Zevi ${TAG#v} (zevi.${RELEASE_TAG##*-zevi.})" \
+            --notes-file "$RUNNER_TEMP/notes.md" "--latest=$LATEST"
+          echo "Released $RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  report-failure:
+    needs: [resolve, build, port, port-build, port-retry, port-retry-build, merge, release]
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.resolve.outputs.skip != 'true' &&
+      (contains(needs.*.result, 'failure') || needs.port.outputs.ok == 'false' ||
+       needs.port-retry.outputs.ok == 'false')
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: '*-port-logs'
+          path: reports
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: '*-logs-*'
+          path: logs
+      - name: Open or update the issue for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          REVISION: ${{ needs.resolve.outputs.revision }}
+          FAILED_PATCH: ${{ needs.resolve.outputs.failed-patch }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "Automatic update to Zed $TAG failed in $run_url."
+            [[ -z $FAILED_PATCH ]] || echo "First patch that did not apply: \`$FAILED_PATCH\`."
+            echo
+            echo "| Job | Result |"
+            echo "|---|---|"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<<"$RESULTS"
+            for report in reports/*/port-report.md; do
+              [[ -f $report ]] || continue
+              echo; cat "$report"
+            done
+            while IFS= read -r -d '' log; do
+              excerpt=$(tail -n 60 "$log" | cut -c1-300)
+              # A fence longer than any backtick run in the log keeps it a code block.
+              longest=$(grep -o '`*' <<<"$excerpt" | awk '{ if (length > n) n = length } END { print n + 0 }')
+              fence=$(printf '%*s' $(( longest < 3 ? 4 : longest + 1 )) '' | tr ' ' '`')
+              name=${log#logs/}
+              echo; echo "<details><summary>${name//</&lt;} (last 60 lines)</summary>"; echo
+              printf '%s\n%s\n%s\n' "$fence" "$excerpt" "$fence"; echo "</details>"
+            done < <(find logs -type f -name '*.log' -print0 2>/dev/null | sort -z)
+            echo
+            # Visible marker: scheduled runs use it to limit retries to once a day.
+            echo "Marker: \`zevi-failed: $TAG $REVISION\`"
+          } > body.md
+          head -c 60000 body.md > issue.md
+          title="Automatic update to Zed $TAG failed"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [[ -n $number ]]; then
+            # One issue per tag: the body always describes the latest failure
+            # (its marker lets scheduled runs skip a known-bad revision).
+            gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body-file issue.md
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" \
+              --body "Failed again in $run_url (revision \`$REVISION\`); the description above is updated."
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file issue.md
+          fi

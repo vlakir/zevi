@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Print the Zevi revision identifier for an upstream Zed tag: a sha256 over
+# the tag and every file that determines the contents of the release bundle.
+# A GitHub release carrying the same identifier is never built twice.
+set -euo pipefail
+export LC_ALL=C
+
+die() { printf 'revision-id: %s\n' "$*" >&2; exit 2; }
+[[ $# == 1 ]] || die "usage: ${0##*/} TAG"
+tag=$1
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a stable Zed tag, got '$tag'"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd -- "$repo"
+
+# Inputs of the bundle. Keep in sync with docs/CI.md.
+files=(
+    .github/actions/zed-env/action.yml
+    .github/workflows/build.yml
+    scripts/apply-patches
+    scripts/build-release
+    scripts/ci-setup-linux
+    patches/series
+)
+for patch in patches/*.patch branding/resources/*.png; do
+    [[ -e $patch ]] && files+=("$patch")
+done
+
+{
+    printf 'zevi-revision-v1\ntag %s\n' "$tag"
+    for file in $(printf '%s\n' "${files[@]}" | sort -u); do
+        [[ -f $file ]] || die "missing input: $file"
+        printf '%s %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$file"
+    done
+} | sha256sum | cut -d' ' -f1

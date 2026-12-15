@@ -1,0 +1,203 @@
+# Reusable: port patches that no longer apply with AI agents (scripts/port-agent).
+#
+# Models are tried in the order of the repository variable PORT_AGENT_MODELS
+# ("provider/model ..."); a model whose provider has no secret is skipped.
+# The agent runs as a separate unprivileged account with only its own
+# provider's key: it cannot read the other keys or any GitHub token, and this
+# job's GITHUB_TOKEN is read-only anyway. Committing and merging happen in
+# update.yml's merge job, which only takes patch files from the artifact.
+name: port
+
+on:
+  workflow_call:
+    inputs:
+      zed-tag:
+        description: Upstream Zed tag (vX.Y.Z)
+        type: string
+        required: true
+      name:
+        description: Prefix of the produced artifact names (port1, port2, ...)
+        type: string
+        required: true
+      start-after:
+        description: Skip models up to and including this one (retry after a failed build)
+        type: string
+        required: false
+        default: ''
+      failure-logs:
+        description: Artifact name pattern with logs of the failed build of a previous port
+        type: string
+        required: false
+        default: ''
+    secrets:
+      OPENAI_API_KEY:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      PLUSVIBE_API_KEY:
+        required: false
+    outputs:
+      ok:
+        description: "'true' if every failing patch was ported and validated"
+        value: ${{ jobs.port.outputs.ok }}
+      model:
+        description: Model that produced the last successful port
+        value: ${{ jobs.port.outputs.model }}
+      patches-artifact:
+        description: Artifact with the ported patches/ directory
+        value: ${{ jobs.port.outputs.patches-artifact }}
+
+permissions: {}
+
+jobs:
+  port:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 330
+    outputs:
+      ok: ${{ steps.port.outputs.ok }}
+      model: ${{ steps.port.outputs.model }}
+      patches-artifact: ${{ steps.port.outputs.ok == 'true' && format('{0}-patches', inputs.name) || '' }}
+    env:
+      ZED_TAG: ${{ inputs.zed-tag }}
+      CARGO_HOME: /mnt/zevi/cargo
+      RUSTUP_HOME: /mnt/zevi/rustup
+      CARGO_TARGET_DIR: /mnt/zevi/target
+      OPENCODE_PREFIX: /opt/zevi-opencode
+      AGENT_USER: zeviagent
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /mnt/zevi
+          sudo chown "$(id -u):$(id -g)" /mnt/zevi
+          df -h / /mnt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download logs of the failed build
+        if: inputs.failure-logs != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.failure-logs }}
+          path: ${{ runner.temp }}/failure-logs
+      # No cache in this job (neither restore nor save): it runs agent code.
+      - name: Build dependencies and the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          scripts/install-rustup
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          # Upstream's script/linux for this tag (via sudo; keeps our rustup).
+          sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME env "PATH=$PATH" scripts/ci-setup-linux "$ZED_TAG"
+          toolchain=$(git -C "$RUNNER_TEMP" init -q upstream && cd "$RUNNER_TEMP/upstream" &&
+            git fetch -q --no-tags --depth=1 https://github.com/zed-industries/zed.git "+refs/tags/$ZED_TAG:refs/tags/$ZED_TAG" &&
+            git show "refs/tags/$ZED_TAG:rust-toolchain.toml" | sed -nE 's/^channel *= *"([0-9.]+)".*/\1/p')
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          # The agent account may use (not modify) the shared toolchains.
+          chmod -R a+rX "$RUSTUP_HOME" "$CARGO_HOME/bin"
+      - name: Install OpenCode
+        env:
+          OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.5.1' }}
+          CLAUDE_CODE_VERSION: ${{ vars.CLAUDE_CODE_VERSION || '2.1.347' }}
+          MODELS: ${{ vars.PORT_AGENT_MODELS }}
+        run: |
+          set -euo pipefail
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 "$OPENCODE_PREFIX"
+          npm install --no-fund --no-audit --prefix "$OPENCODE_PREFIX" "@opencode/cli@$OPENCODE_VERSION"
+          if [[ " $MODELS " == *" claude-agent/"* ]]; then
+            # claude-agent models run Claude Code with CLAUDE_CODE_OAUTH_TOKEN.
+            npm install --no-fund --no-audit --prefix "$OPENCODE_PREFIX" "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+          fi
+          chmod -R a+rX "$OPENCODE_PREFIX"
+          "$OPENCODE_PREFIX/node_modules/.bin/opencode" --version
+      - name: Create the agent account
+        run: |
+          sudo useradd --create-home --shell /bin/bash "$AGENT_USER"
+          # No cron/at jobs that could outlive an attempt.
+          for deny in /etc/cron.deny /etc/at.deny; do
+            echo "$AGENT_USER" | sudo tee -a "$deny" >/dev/null
+          done
+          # The agent works only in /mnt/zevi/port; hide the runner's home
+          # (workspace, runner files) from it.
+          chmod o-rwx "$HOME"
+          # Isolation checks: no sudo, no access to the runner's home.
+          if sudo -u "$AGENT_USER" -- sudo -n true 2>/dev/null; then
+            echo "the agent account must not have sudo rights" >&2; exit 1
+          fi
+          if sudo -u "$AGENT_USER" -- test -r "$HOME"; then
+            echo "the agent account can read $HOME" >&2; exit 1
+          fi
+      # Keys go to a file readable only by the runner account; the port step
+      # itself has no secrets in its environment.
+      - name: Store provider keys for the port step
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          PLUSVIBE_API_KEY: ${{ secrets.PLUSVIBE_API_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : > "$RUNNER_TEMP/provider-keys"
+          for name in OPENAI_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN PLUSVIBE_API_KEY; do
+            if [[ -n ${!name} ]]; then printf '%s=%s\n' "$name" "${!name}" >> "$RUNNER_TEMP/provider-keys"; fi
+          done
+      - name: Port with the configured models
+        id: port
+        env:
+          PORT_AGENT_MODELS: ${{ vars.PORT_AGENT_MODELS }}
+          PLUSVIBE_BASE_URL: ${{ vars.PLUSVIBE_BASE_URL }}
+          START_AFTER: ${{ inputs.start-after }}
+          ATTEMPT_TIMEOUT: ${{ vars.PORT_AGENT_ATTEMPT_TIMEOUT || '2700' }}
+          OPENCODE_CLAUDE_PATH: /opt/zevi-opencode/node_modules/.bin/claude
+          PORT_AGENT_PATH: /opt/zevi-opencode/node_modules/.bin:/mnt/zevi/cargo/bin:/usr/local/bin:/usr/bin:/bin
+        run: |
+          set -uo pipefail
+          args=(--tag "$ZED_TAG" --workdir /mnt/zevi/port --report "$RUNNER_TEMP/port-report.md"
+                --keys-file "$RUNNER_TEMP/provider-keys"
+                --agent-user "$AGENT_USER" --opencode "$OPENCODE_PREFIX/node_modules/.bin/opencode"
+                --pass-env OPENCODE_CLAUDE_PATH
+                --target-dir /mnt/zevi/agent-target --agent-cargo-home /mnt/zevi/agent-cargo
+                --attempt-timeout "$ATTEMPT_TIMEOUT")
+          [[ -z $START_AFTER ]] || args+=(--start-after "$START_AFTER")
+          if [[ -d $RUNNER_TEMP/failure-logs ]]; then
+            while IFS= read -r -d '' log; do args+=(--failure-log "$log"); done \
+              < <(find "$RUNNER_TEMP/failure-logs" -type f -name '*.log' -print0)
+          fi
+          scripts/port-agent "${args[@]}"
+          status=$?
+          rm -f -- "$RUNNER_TEMP/provider-keys"
+          echo "port-agent exit status: $status"
+          # 0 = ported (outputs written by port-agent), 4 = no model succeeded.
+          [[ $status == 0 || $status == 4 ]] || echo "ok=false" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Remove provider keys
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/provider-keys"
+      - name: Upload ported patches
+        if: steps.port.outputs.ok == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.name }}-patches
+          path: |
+            patches/series
+            patches/*.patch
+          if-no-files-found: error
+          retention-days: 30
+      # Not on cancellation: logs are redacted while written, but a cancelled
+      # run is not worth the risk of an unredacted tail.
+      - name: Upload port logs
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.name }}-port-logs
+          path: |
+            ${{ runner.temp }}/port-report.md
+            /mnt/zevi/port/attempts.json
+            /mnt/zevi/port/logs/
+          if-no-files-found: ignore
+          retention-days: 30

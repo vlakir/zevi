@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Rust tests and clippy for the crates changed by the Zevi patches.
+#
+# usage: ci-tests SRC_DIR
+#   SRC_DIR is a Zed checkout prepared by scripts/apply-patches.
+#
+# Tests run in the debug profile on purpose (not --release): the GPUI tests
+# of the menus and the title bar use debug-only labels. All crates go into a
+# single `cargo test` call so their dependencies are built once. Put `uv` on
+# PATH, otherwise the uv case of the Python runner tests is skipped.
+set -euo pipefail
+export LC_ALL=C
+
+die() { printf 'ci-tests: %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 ]] || die "usage: ${0##*/} SRC_DIR"
+src=$(realpath -e -- "$1") || die "no source directory: $1"
+cd -- "$src"
+[[ -s Cargo.lock && -f rust-toolchain.toml && -x script/clippy ]] || die "not a Zed checkout: $src"
+command -v uv >/dev/null || printf 'ci-tests: warning: uv is not on PATH; the uv runner case will be skipped\n' >&2
+
+toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*(#.*)?$/\1/p' rust-toolchain.toml)
+[[ -n $toolchain ]] || die "upstream rust-toolchain.toml does not pin a Rust version"
+export RUSTUP_TOOLCHAIN=$toolchain
+rustup toolchain install "$toolchain" --profile minimal --component clippy --no-self-update
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+
+run() {
+    printf '\nci-tests: $ %s\n' "$*" >&2
+    "$@"
+}
+
+# Run `cargo test ... -- FILTERS` and fail unless tests actually ran and
+# every filter matched at least one test (a renamed test must not silently
+# turn the check into a no-op).
+out=$(mktemp)
+trap 'rm -f -- "$out"' EXIT
+tested() {
+    local filter count
+    local -a filters=()
+    local seen_separator=false
+    for arg in "$@"; do
+        if $seen_separator; then filters+=("$arg"); fi
+        [[ $arg != -- ]] || seen_separator=true
+    done
+    printf '\nci-tests: $ %s\n' "$*" >&2
+    "$@" 2>&1 | tee "$out"
+    count=$(awk '$1 == "running" && $3 ~ /^tests?$/ { n += $2 } END { print n + 0 }' "$out")
+    [[ $count -gt 0 ]] || die "no tests ran for: $*"
+    for filter in "${filters[@]}"; do
+        grep -qE "^test [^ ]*${filter//./\\.}[^ ]* \.\.\. ok" "$out" ||
+            die "filter '$filter' matched no passing test"
+    done
+    printf 'ci-tests: %s test(s) ran\n' "$count" >&2
+}
+
+set -o pipefail
+tested cargo test --locked -p tasks_ui -p title_bar -p project_panel -p project --lib -- \
+    run_profile:: run_file:: run_configuration run_configurations:: test_run_file_context_menu_entry
+tested cargo test --locked -p tasks_ui --lib
+run ./script/clippy -p tasks_ui -p title_bar -p project_panel -p project

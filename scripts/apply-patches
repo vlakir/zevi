@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Check out a Zed release tag and apply the Zevi patch series on top of it.
+#
+# Shared by CI, the porting agent and local builds. Every patch becomes one
+# commit, so a patch can be regenerated with `git format-patch`/`git diff`.
+# After the whole series (not with --until), the binary branding icons
+# branding/resources/*.png are copied over crates/zed/resources/ and
+# committed separately; they are deliberately kept out of the patches.
+#
+# Exit codes (stable; the CI workflows and scripts/port-agent rely on them):
+#   0  all requested patches applied
+#   1  environment, network or checkout error
+#   2  usage or invalid series
+#   3  a patch does not apply; its name is printed and written to --report
+set -euo pipefail
+export LC_ALL=C
+
+prog=${0##*/}
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit "${2:-1}"; }
+usage_error() { printf '%s: %s\n' "$prog" "$*" >&2; usage >&2; exit 2; }
+log() { printf '%s: %s\n' "$prog" "$*" >&2; }
+usage() {
+    cat <<EOF
+usage: $prog [options] TAG SRC_DIR
+
+Fetch refs/tags/TAG from upstream Zed into the new or empty SRC_DIR and apply
+the patches listed in the series file in order.
+
+options:
+  --patches-dir DIR  directory with 'series' and the patches (default: <repo>/patches)
+  --until NAME       stop before patch NAME (it must be listed in the series);
+                     the branding icons are not copied then
+  --branding-dir DIR icons copied after the series (default: <repo>/branding/resources)
+  --report FILE      write key=value results (status, failed_patch, ...)
+  -h, --help         show this help
+
+environment:
+  ZEVI_UPSTREAM_URL  upstream repository (default: https://github.com/zed-industries/zed.git)
+EOF
+}
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+patches_dir=$repo/patches
+branding_dir=$repo/branding/resources
+until=
+report=
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --patches-dir) [[ $# -ge 2 ]] || usage_error "$1 needs a value"; patches_dir=$2; shift 2 ;;
+        --until) [[ $# -ge 2 ]] || usage_error "$1 needs a value"; until=$2; shift 2 ;;
+        --report) [[ $# -ge 2 ]] || usage_error "$1 needs a value"; report=$2; shift 2 ;;
+        --branding-dir) [[ $# -ge 2 ]] || usage_error "$1 needs a value"; branding_dir=$2; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) usage_error "unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+[[ $# == 2 ]] || usage_error "expected TAG and SRC_DIR"
+tag=$1
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre)?$ ]] || usage_error "expected an upstream release tag (e.g. v1.32.0), got '$tag'"
+[[ -n $2 ]] || usage_error "SRC_DIR must not be empty"
+src=$(realpath -ms -- "$2")
+patches_dir=$(realpath -e -- "$patches_dir") || usage_error "no patches directory: $patches_dir"
+series=$patches_dir/series
+[[ -f $series ]] || usage_error "no series file: $series"
+
+write_report() {
+    [[ -n $report ]] || return 0
+    printf '%s\n' "$@" >"$report"
+}
+
+# Parse the series: one file name per line, '#' comments and blank lines ignored.
+names=()
+declare -A seen=()
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -n $line ]] || continue
+    [[ $line =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.patch$ ]] || usage_error "invalid patch name in series: '$line'"
+    [[ -z ${seen[$line]:-} ]] || usage_error "patch listed twice in series: $line"
+    seen[$line]=1
+    [[ -f $patches_dir/$line && -s $patches_dir/$line ]] || usage_error "missing or empty patch: $patches_dir/$line"
+    names+=("$line")
+done <"$series"
+for file in "$patches_dir"/*.patch; do
+    [[ -e $file ]] || continue
+    [[ -n ${seen[${file##*/}]:-} ]] || usage_error "patch is not listed in series: ${file##*/}"
+done
+if [[ -n $until && -z ${seen[$until]:-} ]]; then
+    usage_error "--until patch is not in the series: $until"
+fi
+
+if [[ -e $src || -L $src ]]; then
+    [[ -d $src && ! -L $src ]] || die "SRC_DIR exists and is not a directory: $src"
+    [[ -z $(find "$src" -mindepth 1 -maxdepth 1 -printf x -quit) ]] || die "SRC_DIR must be empty: $src"
+fi
+for tool in git realpath find; do
+    command -v "$tool" >/dev/null || die "missing tool: $tool"
+done
+
+upstream=${ZEVI_UPSTREAM_URL:-https://github.com/zed-industries/zed.git}
+ref=refs/tags/$tag
+mkdir -p -- "$src"
+git init -q -- "$src"
+cd -- "$src"
+git config user.name "Zevi patch series"
+git config user.email "zevi-patches@invalid"
+git config commit.gpgsign false
+git config advice.detachedHead false
+# Request the fully qualified tag, never a branch with the same name.
+if ! git fetch -q --no-tags --depth=1 "$upstream" "+$ref:$ref"; then
+    write_report status=fetch-failed "tag=$tag"
+    die "cannot fetch $ref from $upstream"
+fi
+base=$(git rev-parse --verify "$ref^{commit}")
+git checkout -q --detach "$base"
+log "upstream $tag = $base"
+
+applied=0
+for name in "${names[@]}"; do
+    [[ $name != "$until" ]] || break
+    patch=$patches_dir/$name
+    index=$((applied + 1))
+    # --3way is deliberately not used: a release must never contain conflict
+    # resolution that nobody reviewed. Binary hunks (format-patch --binary)
+    # are applied by git apply as well.
+    if ! output=$(git apply --index --whitespace=nowarn -- "$patch" 2>&1); then
+        printf '%s\n' "$output" >&2
+        git reset -q --hard "HEAD"
+        git clean -qfdx
+        write_report status=patch-failed "tag=$tag" "base_commit=$base" \
+            "failed_patch=$name" "failed_index=$index" "applied=$applied"
+        log "FAILED: $name (patch $index of ${#names[@]}) does not apply to $tag"
+        printf 'failed_patch=%s\n' "$name"
+        exit 3
+    fi
+    git commit -q --no-verify -m "zevi: $name" -m "Applied from patches/$name by scripts/apply-patches."
+    applied=$index
+    log "applied $name"
+done
+
+if [[ -z $until && -d $branding_dir ]]; then
+    icons=()
+    for icon in "$branding_dir"/*.png; do
+        [[ -f $icon ]] && icons+=("$icon")
+    done
+    if [[ ${#icons[@]} -gt 0 ]]; then
+        resources=crates/zed/resources
+        [[ -d $resources ]] || die "no $resources in $tag for the branding icons"
+        cp -- "${icons[@]}" "$resources/"
+        git add -- "$resources"
+        if ! git diff --cached --quiet; then
+            git commit -q --no-verify -m "zevi: branding resources" \
+                -m "Copied from branding/resources by scripts/apply-patches."
+        fi
+        log "copied ${#icons[@]} branding icon(s) into $resources"
+    fi
+fi
+
+write_report status=ok "tag=$tag" "base_commit=$base" "applied=$applied" "head_commit=$(git rev-parse HEAD)"
+log "applied $applied patch(es) on $tag in $src"

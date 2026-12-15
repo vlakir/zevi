@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Choose the next Zevi release tag for a Zed tag.
+
+usage: release-tag ZED_TAG < existing-release-tags
+
+Prints `release_tag=vX.Y.Z-zevi.N` (N = highest N for this Zed tag + 1) and
+`latest=true|false`: true only if the new release sorts at or above every
+existing Zevi release (Zed version first, then N), so rebuilding an older
+Zed tag never takes the "latest" badge from a newer release.
+"""
+
+import re
+import sys
+
+ZED = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)-zevi\.([1-9]\d*)")
+
+
+def main():
+    if len(sys.argv) != 2 or not ZED.fullmatch(sys.argv[1]):
+        print("usage: release-tag vX.Y.Z < tags", file=sys.stderr)
+        return 2
+    zed = tuple(int(part) for part in ZED.fullmatch(sys.argv[1]).groups())
+    existing = []
+    for line in sys.stdin:
+        match = RELEASE.fullmatch(line.strip())
+        if match:
+            existing.append(tuple(int(part) for part in match.groups()))
+    number = max((n for *version, n in existing if tuple(version) == zed), default=0) + 1
+    new = (*zed, number)
+    latest = all(new >= other for other in existing)
+    print(f"release_tag={sys.argv[1]}-zevi.{number}")
+    print(f"latest={'true' if latest else 'false'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

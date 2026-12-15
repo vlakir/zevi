@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Static checks: shellcheck for the shell scripts, actionlint for workflows
+# (actionlint also runs shellcheck on `run:` blocks when it is on PATH).
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+for tool in shellcheck actionlint; do
+    command -v "$tool" >/dev/null || { echo "lint: $tool not found (pipx install shellcheck-py actionlint-py)" >&2; exit 1; }
+done
+mapfile -t shell_scripts < <(grep -lE '^#!/(usr/)?bin/(env )?(ba)?sh' scripts/*)
+shellcheck --severity=style "${shell_scripts[@]}"
+actionlint
+echo "lint: ok (${#shell_scripts[@]} shell scripts, workflows)"

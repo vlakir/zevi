@@ -1,0 +1,2 @@
+# Copied over crates/zed/resources/ after the patches are applied.
+# Sources: ../app-icon.svg, ../app-icon-dev.svg (render with inkscape at 512 and 1024 px).
