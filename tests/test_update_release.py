@@ -393,6 +393,13 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertTrue(oldest.exists())
         self.assertRegex(os.readlink(self.current), r"v1\.5\.0-zevi\.1-")
 
+    def test_invalid_keep_setting_only_warns(self):
+        self.install_initial()
+        self.publish("v1.3.0-zevi.1")
+        result = self.run_update("--repo", REPO, ZEVI_KEEP_OLD_RELEASES="many")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: not pruning", result.stderr)
+
     def test_lock_contention_leaves_current_alone(self):
         previous = self.install_initial()
         self.publish("v1.3.0-zevi.1")

@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -398,29 +399,57 @@ class Porter:
         ])
         started = time.monotonic()
         timeout = self.args.attempt_timeout
+        expired = threading.Event()
+        process = None
+
+        def watchdog():
+            # A process that keeps the output pipe open (e.g. a daemonized
+            # child) would block the reader forever: kill everything the
+            # agent owns at the deadline.
+            expired.set()
+            if self.user:
+                self.sudo("-u", self.user, "--", "kill", "-KILL", "-1", check=False)
+            elif process is not None:
+                try:
+                    os.killpg(process.pid, 9)
+                except OSError:
+                    pass
+
+        timer = threading.Timer(timeout + self.args.watchdog_grace, watchdog)
         try:
             # Output is redacted line by line as it is written.
-            with open(log_path, "w", encoding="utf-8") as stream, subprocess.Popen(
-                ["timeout", "--kill-after=30", str(timeout), *command],
-                cwd=tree,
-                env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-            ) as process:
-                process.stdin.write(self.secrets[key_name] + "\n")
-                process.stdin.close()
-                for line in process.stdout:
-                    stream.write(self.redactor.text(line))
-                    stream.flush()
+            with open(log_path, "w", encoding="utf-8") as stream:
                 try:
-                    code = process.wait(timeout=120)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    code = 124
+                    process = subprocess.Popen(
+                        ["timeout", "--kill-after=30", str(timeout), *command],
+                        cwd=tree,
+                        env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                        start_new_session=True,
+                    )
+                    timer.start()
+                    with process:
+                        try:
+                            process.stdin.write(self.secrets[key_name] + "\n")
+                            process.stdin.close()
+                        except (BrokenPipeError, OSError) as error:
+                            stream.write(f"port-agent: could not hand over the key: {error}\n")
+                        for line in process.stdout:
+                            stream.write(self.redactor.text(line))
+                            stream.flush()
+                        code = process.wait()
+                except OSError as error:
+                    # The agent could not start: try the next model.
+                    stream.write(f"port-agent: could not start the agent: {error}\n")
+                    code = 127
+            if expired.is_set():
+                code = 124
         finally:
+            timer.cancel()
             self.cleanup_agent(home)
             if self.user:
                 self.sudo("chown", "-R", f"{os.getuid()}:{os.getgid()}", tree)
@@ -694,6 +723,8 @@ def main():
     parser.add_argument("--report", help="write a Markdown report of all attempts")
     parser.add_argument("--keys-file", help="NAME=VALUE provider keys, readable only by this user")
     parser.add_argument("--attempt-timeout", type=int, default=2700, help="seconds per agent run")
+    parser.add_argument("--watchdog-grace", type=float, default=90.0,
+                        help="seconds after --attempt-timeout before every agent process is killed")
     parser.add_argument("--check-timeout", type=int, default=5400, help="seconds for cargo check")
     parser.add_argument("--agent-user", help="run the agent and its code as this account via sudo (CI)")
     parser.add_argument("--pass-env", action="append", default=[], help="extra (non-secret) variable for the agent")

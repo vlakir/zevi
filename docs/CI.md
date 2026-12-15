@@ -65,32 +65,53 @@ change, or change an input file, to rebuild with new settings.
 
 **Caches.** Only trusted builds (series from `main`, no port artifact)
 restore and save caches, under the `zevi-main-*` keys, and only the Cargo
-registry and the release `target/`. No executables come from a cache: the
-pinned rustup (sha256-checked) and the Zed toolchain are installed on every
-run. `port.yml` and port builds neither restore nor save any cache.
+registry (`/mnt/zevi/build-cargo`) and the release `target/`. No executables
+come from a cache: the pinned rustup (sha256-checked) and the Zed toolchain
+are installed on every run. `port.yml` and port builds neither restore nor
+save any cache.
 
 **Patch code runs unprivileged.** Everything that executes code from the
 patches — `build-release`, `ci-tests` (build scripts, proc macros, tests) and
 the built editor in `gui-smoke` — runs through `scripts/run-isolated` as a
 separate account (`zevibuild` in the build containers, `zevismoke` on the
 smoke-test host, `zeviagent` for the port agent) with an allow-listed
-environment: no `GITHUB_TOKEN`, `ACTIONS_RUNTIME_TOKEN`/`ACTIONS_CACHE_URL`
-or provider keys, no sudo, no access to the runner's home or to the memory
-of root's/the runner's processes. `scripts/stop-user` kills the account's
-leftover processes before later steps (artifact upload) run.
+environment (never a variable named like a token, secret, password or key):
+no `GITHUB_TOKEN`, `ACTIONS_RUNTIME_TOKEN`/`ACTIONS_CACHE_URL` or provider
+keys, no sudo, no access to the runner's home or to the memory of root's or
+the runner's processes.
 
-**Residual risk.** This reduces, but does not remove, the chance that
-agent-written code influences later trusted runs:
+- Tools stay root-owned and read-only for these accounts: rustup,
+  `$CARGO_HOME/bin` and the toolchain are installed by root before any patch
+  code runs (`ci-setup-linux --toolchain`, then `ZEVI_TOOLCHAIN_PREINSTALLED=1`)
+  and `$CARGO_HOME/bin` is not added to `GITHUB_PATH`. `zevibuild` owns only
+  `build-cargo`, `target`, `target-tests`, `cache`, `src` and `out` under
+  `/mnt/zevi`. Root steps after patch code use
+  `PATH=/usr/sbin:/usr/bin:/sbin:/bin`; `run-isolated` and `stop-user`
+  resolve their own tools from fixed paths.
+- Logs are written by root into root-owned directories. `gui-smoke`
+  results are copied after `scripts/stop-user` with
+  `rsync --no-links --no-specials --no-devices` into a runner directory, and
+  only that copy is uploaded (upload-artifact follows symlinks). In
+  `gui-smoke`, `$SMOKE` and `$SMOKE/bin` belong to root; `zevismoke` owns only
+  `app/` (which it unpacks itself) and the screenshot directories.
+- `scripts/stop-user` kills the account's leftover processes before root
+  reads its output, saves caches or uploads artifacts.
 
-- The cache service is scoped to the branch, and port runs execute on
-  `main`. Should agent code still obtain the job's `ACTIONS_RUNTIME_TOKEN`
-  (e.g. through a runner or kernel weakness), it could create `zevi-main-*`
-  entries; cache keys are predictable, and a poisoned `target/` contains
-  compiled build scripts that a later trusted build would execute. Clearing
-  the Actions caches after a suspicious port is the remedy.
-- A ported patch itself is merged and released automatically once all
-  checks pass (the project's decision); tests are the only safeguard
-  against harmful but test-passing changes.
+**Residual risk.**
+
+- Escaping one of these accounts (a kernel, container or runner
+  vulnerability) would give access to the job's tokens; in a port run on
+  `main` such code could then write `zevi-main-*` cache entries with
+  predictable keys, and a poisoned `target/` holds compiled build scripts a
+  later trusted build would run. Clear the Actions caches after a suspicious
+  port.
+- Once a port is merged, its code is trusted by definition: later builds
+  run it with cache write access. A harmful change that passes every check
+  is released automatically (the project's decision); the tests are the
+  only safeguard, and clearing caches does not undo the merged patch.
+- `script/bundle-linux` calls `rustup target add` for the musl target as
+  the build account; this relies on rustup treating an already installed
+  target as a no-op on a read-only `RUSTUP_HOME`.
 
 **Pinning.** Third-party actions are pinned by commit SHA (version in a
 comment), the build container by image digest, OpenCode (`2.5.1`), Claude

@@ -26,6 +26,7 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T012** — Harden port builds against cache poisoning (P1–P3 of the T001 review).
 - **T003** — Research long-open popular Zed requests: ranked candidates
   in `docs/candidates.md`; features became T006–T011.
 

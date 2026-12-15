@@ -9,7 +9,15 @@ set -euo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
 die() { printf 'ci-setup-linux: %s\n' "$*" >&2; exit 1; }
-[[ $# == 1 ]] || die "usage: ${0##*/} TAG"
+# --toolchain: also install the tag's Rust toolchain (with everything the
+# bundle and the tests need) into RUSTUP_HOME and make it read-only for
+# other accounts, which then run with ZEVI_TOOLCHAIN_PREINSTALLED=1.
+with_toolchain=false
+if [[ ${1:-} == --toolchain ]]; then
+    with_toolchain=true
+    shift
+fi
+[[ $# == 1 ]] || die "usage: ${0##*/} [--toolchain] TAG"
 tag=$1
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a stable Zed tag, got '$tag'"
 [[ $(id -u) == 0 ]] || die "must run as root (CI container)"
@@ -58,4 +66,17 @@ apt_retry install -y -q --no-install-recommends llvm-18
 for tool in clang-18 clang++-18 ld.lld-18 llvm-objcopy-18 musl-gcc; do
     command -v "$tool" >/dev/null || die "$tool is missing after setup"
 done
+if $with_toolchain; then
+    [[ -n ${RUSTUP_HOME:-} && -n ${CARGO_HOME:-} ]] || die "--toolchain needs RUSTUP_HOME and CARGO_HOME"
+    git -C "$work" show "refs/tags/$tag:rust-toolchain.toml" >"$work/rust-toolchain.toml"
+    toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*(#.*)?$/\1/p' \
+        "$work/rust-toolchain.toml")
+    [[ -n $toolchain ]] || die "rust-toolchain.toml of $tag does not pin a Rust version"
+    "$CARGO_HOME/bin/rustup" toolchain install "$toolchain" --profile minimal --no-self-update \
+        --component rust-src,clippy \
+        --target wasm32-wasip2,wasm32-unknown-unknown,"$(uname -m)-unknown-linux-musl"
+    chown -R root:root "$RUSTUP_HOME" "$CARGO_HOME"
+    chmod -R go-w,a+rX "$RUSTUP_HOME" "$CARGO_HOME"
+    printf 'ci-setup-linux: Rust %s installed read-only in %s\n' "$toolchain" "$RUSTUP_HOME" >&2
+fi
 printf 'ci-setup-linux: dependencies for %s installed on %s\n' "$tag" "$os_name" >&2

@@ -37,6 +37,11 @@ def good():
     text = Path("src/lib.txt").read_text()
     Path("src/lib.txt").write_text(text.replace("fn renamed()", "fn renamed()\n// zevi feature"))
     Path("src/new.txt").write_text("added by zevi\n")
+if behavior == "daemon":
+    # A child that keeps stdout open after the agent itself exits.
+    import subprocess as sp
+    sp.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    sys.exit(0)
 if behavior == "leaklog":
     print("debug: my key is " + key_value)
     good()
@@ -354,6 +359,24 @@ class PortAgentTest(unittest.TestCase):
             self.assertNotIn("sk-anthropic-test", text)
         self.assertIn("***REDACTED***", (self.work / "logs" / "attempt-02-anthropic.log").read_text())
         self.assertNotIn("sk-", (self.patches / "0100-feature.patch").read_text())
+
+    def test_watchdog_ends_an_attempt_whose_children_hold_the_output(self):
+        result = self.port("openai/daemon anthropic/good", "--attempt-timeout", "2", "--watchdog-grace", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        attempts = json.loads((self.work / "attempts.json").read_text())
+        self.assertEqual([a["outcome"] for a in attempts], ["timeout", "ported"])
+        self.assertLess(attempts[0]["seconds"], 60)
+
+    def test_agent_that_cannot_start_moves_on(self):
+        missing = self.root / "no-such-opencode"
+        result = subprocess.run(
+            [sys.executable, self.checkout / "scripts" / "port-agent", "--tag", "v1.1.0",
+             "--models", "openai/good anthropic/good", "--workdir", self.work, "--skip-cargo",
+             "--opencode", missing],
+            env=self.env, capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        attempts = json.loads((self.work / "attempts.json").read_text())
+        self.assertEqual([a["outcome"] for a in attempts], ["agent-error", "agent-error"])
 
     def test_nothing_to_port(self):
         (self.patches / "0100-feature.patch").write_text(ORIGINAL_PATCH.replace("fn original()", "fn renamed()"))

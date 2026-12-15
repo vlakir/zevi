@@ -32,16 +32,21 @@ class RunIsolatedTest(unittest.TestCase):
                 "CARGO_BUILD_JOBS": "4",
                 "ZED_TAG": "v1.2.3",
                 "GITHUB_ACTIONS": "true",
+                "CARGO_REGISTRY_TOKEN": "cargo-secret",
+                "ZEVI_SECRET_THING": "zevi-secret",
             }
             result = subprocess.run(
                 [SCRIPT, getpass.getuser(), "--", "env"], env=env, capture_output=True, text=True, check=True)
             seen = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-            for name in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_CACHE_URL", "GITHUB_TOKEN", "OPENAI_API_KEY"):
+            for name in ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_CACHE_URL", "GITHUB_TOKEN", "OPENAI_API_KEY",
+                         "CARGO_REGISTRY_TOKEN", "ZEVI_SECRET_THING"):
                 self.assertNotIn(name, seen)
             self.assertEqual(seen["CARGO_HOME"], "/mnt/zevi/cargo")
             self.assertEqual(seen["CARGO_BUILD_JOBS"], "4")
             self.assertEqual(seen["ZED_TAG"], "v1.2.3")
             self.assertEqual(seen["USER"], getpass.getuser())
+            # The caller's PATH reaches the command unchanged.
+            self.assertEqual(seen["PATH"], env["PATH"])
 
     def test_rejects_bad_usage(self):
         for args in (["root", "env"], ["Bad User", "--", "env"]):
