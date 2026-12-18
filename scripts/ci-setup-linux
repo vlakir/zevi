@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Install the build dependencies of a Zed release tag in a CI container.
+# Install the build dependencies of a Zed release tag.
 #
 # Runs as root in a fresh ubuntu:20.04 container (the glibc baseline of the
-# upstream Linux release, which is built on Ubuntu 20.04 with clang-18).
+# upstream Linux release, which is built on Ubuntu 20.04 with clang-18) and,
+# for the port job, directly on the GitHub-hosted Ubuntu runner.
 # Upstream's script/linux expects clang-18/lld-18 to be installable, which on
 # 20.04 requires the apt.llvm.org repository; everything else is upstream's.
 set -euo pipefail
@@ -20,10 +21,10 @@ fi
 [[ $# == 1 ]] || die "usage: ${0##*/} [--toolchain] TAG"
 tag=$1
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a stable Zed tag, got '$tag'"
-[[ $(id -u) == 0 ]] || die "must run as root (CI container)"
+[[ $(id -u) == 0 ]] || die "must run as root"
 os_id=$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')
 os_name=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '"')
-[[ $os_id == ubuntu ]] || die "expected an Ubuntu container, got ${os_name:-unknown}"
+[[ $os_id == ubuntu ]] || die "expected an Ubuntu system, got ${os_name:-unknown}"
 
 apt_retry() {
     local attempt
@@ -82,6 +83,14 @@ for tool in cmake ctest cpack; do
         dpkg-divert --local --rename --add "/usr/bin/$tool" >/dev/null
     fi
     ln -sfn "/opt/cmake/bin/$tool" "/usr/bin/$tool"
+done
+# A CI runner image, unlike a fresh container, has its own CMake earlier in
+# PATH (/usr/local/bin precedes /usr/bin). Point that one at the pinned build
+# too, so the check below and every later step of the job use one version.
+for tool in cmake ctest cpack; do
+    if [[ -e /usr/local/bin/$tool || -L /usr/local/bin/$tool ]]; then
+        ln -sfn "/opt/cmake/bin/$tool" "/usr/local/bin/$tool"
+    fi
 done
 cmake_version_line=$(cmake --version | head -n 1)
 [[ $cmake_version_line == "cmake version $cmake_version" ]] || die "CMake $cmake_version is not active"
