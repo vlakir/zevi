@@ -108,8 +108,10 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -uo pipefail
-          scripts/apply-patches --report "$RUNNER_TEMP/apply.report" "$TAG" "$RUNNER_TEMP/src"
-          status=$?
+          # The job shell is `bash -e`, so a plain call would abort on the
+          # expected status 3 before it can be classified; capture it explicitly.
+          status=0
+          scripts/apply-patches --report "$RUNNER_TEMP/apply.report" "$TAG" "$RUNNER_TEMP/src" || status=$?
           case $status in
             0) echo "ok=true" >> "$GITHUB_OUTPUT" ;;
             3) echo "ok=false" >> "$GITHUB_OUTPUT"

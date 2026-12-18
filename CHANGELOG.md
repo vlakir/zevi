@@ -10,6 +10,10 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- The update workflow no longer fails when a patch has to be ported: the
+  `resolve` and `port` steps capture the expected non-zero status of
+  `apply-patches` (3 = port it) and `port-agent` (4 = no model succeeded)
+  instead of being aborted by the shell's `errexit` (T021).
 - CI builds on Ubuntu 20.04 use clang-18 / ld.lld-18 like upstream and a
   pinned CMake 3.31 (wasmtime needs 3.18+) (T004).
 - `stop-user` really kills the build account's processes on Ubuntu 20.04
