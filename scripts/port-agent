@@ -223,6 +223,16 @@ def git_entries(root):
     return sorted(found)
 
 
+def toolchain_channel(tree):
+    """The Rust channel pinned by `rust-toolchain.toml` in `tree`, if any."""
+    try:
+        text = (Path(tree) / "rust-toolchain.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    match = re.search(r'^channel[ \t]*=[ \t]*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else ""
+
+
 def opencode_config(models):
     """OpenCode configuration: providers for the requested models and permissions."""
     config = {
@@ -335,7 +345,7 @@ class Porter:
         prefix = ["sudo", "-n", "-u", self.user, "--"] if self.user else []
         return [*prefix, "env", "-i", *assignments, *[str(c) for c in command]]
 
-    def base_env(self, home):
+    def base_env(self, home, tree):
         env = {
             "PATH": os.environ.get("PORT_AGENT_PATH", "/usr/local/bin:/usr/bin:/bin"),
             "HOME": str(home),
@@ -350,6 +360,16 @@ class Porter:
             "CARGO_HOME": str(self.agent_cargo_home),
             "CARGO_TARGET_DIR": str(self.agent_target),
         }
+        # The toolchain is installed beforehand (as root in the build
+        # container, by the runner for the port job) and is read-only for the
+        # agent, while upstream's rust-toolchain.toml also lists IDE-only
+        # components and wasm targets. Selecting the pinned channel directly
+        # keeps rustup from trying to install them on every cargo call (it
+        # would fail on the read-only RUSTUP_HOME), the same way build-release
+        # and ci-tests do.
+        channel = toolchain_channel(tree)
+        if channel:
+            env["RUSTUP_TOOLCHAIN"] = channel
         for name in ["RUSTUP_HOME", *self.args.pass_env]:
             if name in os.environ and name not in KEY_NAMES:
                 env[name] = os.environ[name]
@@ -389,7 +409,7 @@ class Porter:
         if self.user:
             self.sudo("chown", "-R", f"{self.user}:", tree)
             run(["chmod", "-R", "a+rX", context])
-        env = self.base_env(home)
+        env = self.base_env(home, tree)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(opencode_config(self.models))
         command = self.as_agent(env, [
             "sh", "-c", KEY_WRAPPER, key_name,
@@ -515,7 +535,7 @@ class Porter:
         return patch, files
 
     def cargo(self, check_tree, args, log_path, timeout, home):
-        env = self.base_env(home)
+        env = self.base_env(home, check_tree)
         env["CARGO_TERM_COLOR"] = "never"
         code, out = run(self.as_agent(env, ["cargo", *args]), cwd=check_tree,
                         env={"PATH": "/usr/local/bin:/usr/bin:/bin"}, check=False, timeout=timeout,

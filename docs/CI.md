@@ -143,7 +143,10 @@ configuration via `OPENCODE_CONFIG_CONTENT`; PlusVibe is a custom
   without external diff/textconv). `cargo metadata`/`cargo check` execute
   agent-written build scripts, so they also run as `zeviagent` with `env -i`
   and no keys (agent-owned `CARGO_HOME` and target dir, deleted and
-  recreated empty for every agent run and every validation);
+  recreated empty for every agent run and every validation); both select the
+  channel pinned by `rust-toolchain.toml` with `RUSTUP_TOOLCHAIN`, so rustup
+  never installs the file's IDE components or wasm targets into the
+  read-only toolchain;
 - after each attempt all processes of `zeviagent` are killed
   (`kill -KILL -1` as that account, repeated until `pgrep` finds none);
   `zeviagent` is listed in `/etc/cron.deny` and `/etc/at.deny`;

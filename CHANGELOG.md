@@ -10,6 +10,11 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- The patch port selects the pinned Rust channel (`RUSTUP_TOOLCHAIN`) for
+  the agent and for the validation cargo, as `build-release` and `ci-tests`
+  already did. rustup no longer tries to add upstream's IDE-only components
+  and wasm targets to the read-only toolchain directory, which failed with
+  "Permission denied" in both places for v1.33.0 (T023).
 - The port job installs the pinned CMake on the GitHub-hosted runner too:
   the runner image's own `/usr/local/bin/cmake` comes first in `PATH`, so the
   activation check failed ("CMake 3.31.10 is not active") before the port

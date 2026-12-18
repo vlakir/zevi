@@ -28,6 +28,7 @@ with record.open("a") as stream:
         "key_in_argv": bool(key_value) and any(key_value in a for a in sys.argv),
         "cargo_home_entries": sorted(os.listdir(os.environ["CARGO_HOME"])),
         "target_entries": sorted(os.listdir(os.environ["CARGO_TARGET_DIR"])),
+        "rustup_toolchain": os.environ.get("RUSTUP_TOOLCHAIN", ""),
     }) + "\n")
 # Leave something behind for the next attempt to find.
 Path(os.environ["CARGO_HOME"], "planted").write_text(model)
@@ -102,6 +103,9 @@ class PortAgentTest(unittest.TestCase):
         git = ["git", "-C", str(upstream), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", str(upstream)], check=True)
         (upstream / "src" / "lib.txt").write_text("header\nfn original()\n")
+        (upstream / "rust-toolchain.toml").write_text(
+            '[toolchain]\nchannel = "1.90.0"\ncomponents = ["clippy", "rustfmt", "rust-src"]\n'
+            'targets = ["wasm32-wasip2"]\n')
         (upstream / "crates" / "zed" / "resources").mkdir(parents=True)
         (upstream / "crates" / "zed" / "resources" / "app-icon.png").write_bytes(b"upstream icon")
         subprocess.run([*git, "add", "-A"], check=True)
@@ -321,6 +325,25 @@ class PortAgentTest(unittest.TestCase):
         for call in calls:
             self.assertFalse([k for k in call["env"] if k.endswith(("_API_KEY", "_TOKEN"))], call["env"])
             self.assertIn("CARGO_TARGET_DIR", call["env"])
+
+    def test_agent_and_validation_use_the_pinned_toolchain(self):
+        cargo = self.root / "tools" / "cargo"
+        cargo.write_text(
+            f"#!{sys.executable}\nimport json, os\n"
+            f"open({str(self.root / 'toolchain.jsonl')!r}, 'a').write(json.dumps("
+            "{'channel': os.environ.get('RUSTUP_TOOLCHAIN', '')}) + '\\n')\n")
+        cargo.chmod(0o755)
+        result = self.port("anthropic/good", cargo=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Upstream's rust-toolchain.toml asks for IDE components and wasm
+        # targets; the agent and the validation cargo select the pinned channel
+        # directly instead (as build-release and ci-tests do), so rustup never
+        # tries to install them into the read-only RUSTUP_HOME.
+        self.assertEqual([c["rustup_toolchain"] for c in self.agent_calls()], ["1.90.0"])
+        calls = [json.loads(line)["channel"]
+                 for line in (self.root / "toolchain.jsonl").read_text().splitlines()]
+        self.assertTrue(calls)
+        self.assertEqual(calls, ["1.90.0"] * len(calls))
 
     def test_cargo_dirs_are_fresh_for_every_attempt_and_validation(self):
         cargo = self.root / "tools" / "cargo"
