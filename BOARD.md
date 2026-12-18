@@ -15,6 +15,13 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T023** — The port agent could not use the Rust toolchain: rustup read
+  `1.100.0` from upstream's `rust-toolchain.toml`, tried to add its IDE
+  components and wasm targets, and failed writing to the read-only
+  `RUSTUP_HOME` (`could not create temp file …/rustup/tmp/…: Permission
+  denied`) in the agent session and in the validation cargo alike.
+  `port-agent` now selects the pinned channel with `RUSTUP_TOOLCHAIN`, like
+  `build-release` and `ci-tests`, and the port-agent tests cover it.
 - **T022** — The port job died in `ci-setup-linux` on the runner's own CMake:
   `/usr/local/bin/cmake` (3.31.6 from the runner image) precedes `/usr/bin`,
   so the pinned 3.31.10 installed by the script was not the active one and its
