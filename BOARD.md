@@ -15,6 +15,12 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T022** — The port job died in `ci-setup-linux` on the runner's own CMake:
+  `/usr/local/bin/cmake` (3.31.6 from the runner image) precedes `/usr/bin`,
+  so the pinned 3.31.10 installed by the script was not the active one and its
+  exact-version check failed before the port agent ran. The script now points
+  `/usr/local/bin/{cmake,ctest,cpack}` at the pinned build as well (a fresh
+  container has none of them there and is unaffected).
 - **T021** — Automatic updates failed on an expected exit status: the
   workflow shell's `errexit` aborted `resolve` when `apply-patches` returned 3
   (a patch needs porting) so the port never started, and `port` would have

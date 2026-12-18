@@ -10,6 +10,10 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- The port job installs the pinned CMake on the GitHub-hosted runner too:
+  the runner image's own `/usr/local/bin/cmake` comes first in `PATH`, so the
+  activation check failed ("CMake 3.31.10 is not active") before the port
+  agent ran (T022).
 - The update workflow no longer fails when a patch has to be ported: the
   `resolve` and `port` steps capture the expected non-zero status of
   `apply-patches` (3 = port it) and `port-agent` (4 = no model succeeded)
