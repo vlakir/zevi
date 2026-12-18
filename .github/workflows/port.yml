@@ -168,8 +168,8 @@ jobs:
             while IFS= read -r -d '' log; do args+=(--failure-log "$log"); done \
               < <(find "$RUNNER_TEMP/failure-logs" -type f -name '*.log' -print0)
           fi
-          scripts/port-agent "${args[@]}"
-          status=$?
+          status=0
+          scripts/port-agent "${args[@]}" || status=$?
           rm -f -- "$RUNNER_TEMP/provider-keys"
           echo "port-agent exit status: $status"
           # 0 = ported (outputs written by port-agent), 4 = no model succeeded.
