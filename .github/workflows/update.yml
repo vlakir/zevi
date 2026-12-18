@@ -325,8 +325,11 @@ jobs:
           [[ $revision == "$BUILT" && $(jq -r .revision dist/zevi-build-info.json) == "$revision" ]] ||
             { echo "built revision $BUILT does not match $revision" >&2; exit 1; }
           tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
-          if gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq ".[] | select((.body // \"\") | contains(\"zevi-revision: $revision\")) | .tag_name" | grep -q .; then
+          # Not `… | grep -q .`: with pipefail, grep exiting early can make the
+          # pipeline fail with SIGPIPE in the writer even when it matched.
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select((.body // \"\") | contains(\"zevi-revision: $revision\")) | .tag_name")
+          if [[ -n $released ]]; then
             echo "revision already released" >&2; exit 1
           fi
           # Next N for this Zed tag; "latest" only if it sorts at or above

@@ -10,6 +10,10 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- CI lint passes again under current shellcheck: the release job no longer
+  pipes into `grep -q` (SC2337; with `pipefail` the early exit could make the
+  "revision already released" check fail on SIGPIPE), so the `unit` job no
+  longer stops every build (T024).
 - The patch port selects the pinned Rust channel (`RUSTUP_TOOLCHAIN`) for
   the agent and for the validation cargo, as `build-release` and `ci-tests`
   already did. rustup no longer tries to add upstream's IDE-only components
