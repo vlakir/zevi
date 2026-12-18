@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c2fda8758611d057f5407ede381efc66893625fe Mon Sep 17 00:00:00 2001
 From: zevi <zevi@localhost>
 Date: Tue, 15 Dec 2026 11:54:44 +0000
-Subject: [PATCH 2/2] Add PyCharm-style run configurations
+Subject: [PATCH] Add PyCharm-style run configurations
 
 ---
  Cargo.lock                                    |    1 +
@@ -32,10 +32,10 @@ Subject: [PATCH 2/2] Add PyCharm-style run configurations
  create mode 100644 crates/title_bar/src/run_configurations.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 4f00b8e..55734a4 100644
+index b7fbdc6..0d5d4e2 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -18186,6 +18186,7 @@ dependencies = [
+@@ -18466,6 +18466,7 @@ dependencies = [
   "collections",
   "editor",
   "file_icons",
@@ -44,7 +44,7 @@ index 4f00b8e..55734a4 100644
   "gpui",
   "itertools 0.14.0",
 diff --git a/crates/project/src/project.rs b/crates/project/src/project.rs
-index ecf1412..2706cf8 100644
+index aa5e760..e9e6584 100644
 --- a/crates/project/src/project.rs
 +++ b/crates/project/src/project.rs
 @@ -14,6 +14,7 @@ pub mod manifest_tree;
@@ -1355,7 +1355,7 @@ index df5e6bd..68ee827 100644
      }
  
 diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
-index 3e31be7..a87532c 100644
+index 2956f6e..94fd6f8 100644
 --- a/crates/project_panel/src/project_panel.rs
 +++ b/crates/project_panel/src/project_panel.rs
 @@ -60,9 +60,10 @@ use std::{
@@ -1372,7 +1372,7 @@ index 3e31be7..a87532c 100644
  };
  use util::{
      ResultExt, TryFutureExt,
-@@ -1164,6 +1165,20 @@ impl ProjectPanel {
+@@ -1166,6 +1167,20 @@ impl ProjectPanel {
              let is_markdown =
                  !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
              let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
@@ -1393,8 +1393,8 @@ index 3e31be7..a87532c 100644
  
              let settings = ProjectPanelSettings::get_global(cx);
              let visible_worktrees_count = project.visible_worktrees(cx).count();
-@@ -1215,6 +1230,18 @@ impl ProjectPanel {
-                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
+@@ -1220,6 +1235,18 @@ impl ProjectPanel {
+                                 menu.action("Quick Look", Box::new(QuickLook))
                              })
                              .action("Open in Terminal", Box::new(OpenInTerminal))
 +                            .when_some(run_file, |menu, (label, action)| {
@@ -1413,7 +1413,7 @@ index 3e31be7..a87532c 100644
                                  menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                              })
 diff --git a/crates/project_panel/src/project_panel_tests.rs b/crates/project_panel/src/project_panel_tests.rs
-index a11c970..e3fbcbd 100644
+index a49b14b..70b97be 100644
 --- a/crates/project_panel/src/project_panel_tests.rs
 +++ b/crates/project_panel/src/project_panel_tests.rs
 @@ -21,7 +21,11 @@ use project::{FakeFs, ProjectPath};
@@ -1429,7 +1429,7 @@ index a11c970..e3fbcbd 100644
  use util::{path, paths::PathStyle, rel_path::rel_path};
  use workspace::{
      AppState, ItemHandle, MultiWorkspace, Pane, Workspace,
-@@ -14092,3 +14096,76 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
+@@ -14226,3 +14230,76 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
          size(viewport.size.width, row_height),
      )
  }
@@ -1507,7 +1507,7 @@ index a11c970..e3fbcbd 100644
 +    );
 +}
 diff --git a/crates/tasks_ui/Cargo.toml b/crates/tasks_ui/Cargo.toml
-index 0d07c9f..62f4abd 100644
+index 2a9ce24..3291c87 100644
 --- a/crates/tasks_ui/Cargo.toml
 +++ b/crates/tasks_ui/Cargo.toml
 @@ -18,11 +18,14 @@ collections.workspace = true
@@ -1527,7 +1527,7 @@ index 0d07c9f..62f4abd 100644
  tree-sitter-json.workspace = true
 @@ -39,7 +42,6 @@ language = { workspace = true, features = ["test-support"] }
  languages = { workspace = true, features = ["test-support"] }
- node_runtime.workspace = true
+ managed_resources.workspace = true
  project = { workspace = true, features = ["test-support"] }
 -serde_json.workspace = true
  settings = { workspace = true, features = ["test-support"] }
@@ -4163,7 +4163,7 @@ index 0000000..f47f61e
 +    }
 +}
 diff --git a/crates/tasks_ui/src/tasks_ui.rs b/crates/tasks_ui/src/tasks_ui.rs
-index a50f175..90eb0bf 100644
+index 43736ea..b307448 100644
 --- a/crates/tasks_ui/src/tasks_ui.rs
 +++ b/crates/tasks_ui/src/tasks_ui.rs
 @@ -15,6 +15,10 @@ use tree_sitter::{Query, StreamingIterator as _};
@@ -4225,12 +4225,12 @@ index a50f175..90eb0bf 100644
      };
  
      use editor::{Editor, MultiBufferOffset, SelectionEffects};
--    use gpui::{Entity, TestAppContext, UpdateGlobal, VisualTestContext};
-+    use gpui::{Entity, Subscription, TestAppContext, UpdateGlobal, VisualTestContext};
+-    use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal, VisualTestContext};
++    use gpui::{AppContext as _, Entity, Subscription, TestAppContext, UpdateGlobal, VisualTestContext};
      use language::{Language, LanguageConfig};
-     use node_runtime::NodeRuntime;
+     use managed_resources::ManagedResourceStore;
      use project::{
-@@ -1463,4 +1498,94 @@ mod tests {
+@@ -1468,4 +1503,94 @@ mod tests {
              state
          })
      }
@@ -4728,10 +4728,10 @@ index 4295f3c..c08d977 100644
  
          this.observe_diagnostics(cx);
 diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
-index dd46cb6..8c3882c 100644
+index 6159572..9df8077 100644
 --- a/crates/workspace/src/workspace.rs
 +++ b/crates/workspace/src/workspace.rs
-@@ -1581,6 +1581,10 @@ pub enum Event {
+@@ -1628,6 +1628,10 @@ pub enum Event {
      Activate,
      PanelAdded(AnyView),
      WorktreeCreationChanged,
@@ -4743,7 +4743,7 @@ index dd46cb6..8c3882c 100644
  
  /// Controls which types of items should be made visible in the project panel
 diff --git a/crates/zed_actions/src/lib.rs b/crates/zed_actions/src/lib.rs
-index a95cd97..4876159 100644
+index 414aa32..bd26699 100644
 --- a/crates/zed_actions/src/lib.rs
 +++ b/crates/zed_actions/src/lib.rs
 @@ -35,6 +35,28 @@ pub struct ChangeKeybinding {
