@@ -15,6 +15,11 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T024** — Every v1.33.0 port build died in the `port-build / unit` job:
+  shellcheck 0.12, which CI installs at run time, rejects `gh api … | grep -q .`
+  (SC2337). The check also raced: with `pipefail`, `grep -q` exiting after the
+  first match can make the pipeline fail on SIGPIPE in the writer. The
+  "revision already released" check now captures the list and tests `-n`.
 - **T023** — The port agent could not use the Rust toolchain: rustup read
   `1.100.0` from upstream's `rust-toolchain.toml`, tried to add its IDE
   components and wasm targets, and failed writing to the read-only

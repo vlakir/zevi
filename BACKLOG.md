@@ -10,6 +10,21 @@ Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
 
 ## Items
 
+- **T025** — [2026-12-18] Pin the lint tools in CI: `build.yml` runs
+  `pipx install shellcheck-py` / `actionlint-py` unpinned, so a new shellcheck
+  release can turn a release run red at the worst moment (0.12.0 added SC2337
+  and stopped every v1.33.0 build). Pin both versions in the workflow and let
+  `scripts/lint` say which version CI uses when the local one is older.
+  Acceptance: CI installs the pinned versions; a local run with an older tool
+  reports the expected version; no new lint exceptions.
+- **T026** — [2026-12-18] Run the release step's shell as a test: extract the
+  `Check the build matches this commit`/`Publish the release` `run:` blocks
+  from `update.yml` (as `tests/test_ci_exit_codes.py` already does) and drive
+  them under `bash -e -o pipefail` with a stub `gh` and `scripts/*`, covering
+  "already released", "gh fails" and "empty list"; the T024 race and the old
+  swallowed `gh` failure would have been caught without CI. Acceptance: the
+  new test fails on the pre-T024 block and on any future regression of those
+  checks; no network or real `gh`.
 - **T002** — [2026-12-15] Static checks for the Python scripts without
   adding dependencies: `ruff` and `mypy` run through `uvx` from
   `scripts/lint`; scripts stay standard-library only; `unittest` stays, no
