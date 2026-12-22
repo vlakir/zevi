@@ -15,6 +15,14 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T027** — Restore the rebranding patch for Zed v1.33.0: the automatic port
+  had reduced `0001` to a README line, so `v1.33.0-zevi.1` ran as stock Zed
+  (app id `dev.zed.Zed`, Zed's data directories, `zed` binaries). Ported by
+  hand; `StartupWMClass` in the desktop entry; `gui-smoke` checks `WM_CLASS`
+  against the desktop entry and `--app-id dev.zevi.Zevi` in CI. Acceptance:
+  the series applies to v1.33.0; the CI bundle has `bin/zevi`,
+  `libexec/zevi-editor` and `dev.zevi.Zevi.desktop`; gui-smoke passes with the
+  new check and fails on `v1.33.0-zevi.1`.
 - **T020** — `update-release` failed on the dev box with
   `gh attestation verify failed: workflow`: Ubuntu's gh 2.46 has no
   `attestation` command, and only the last line of its command list reached
