@@ -15,6 +15,11 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T030** — `test_does_not_replace_regular_current_or_follow_a_symlink_lock`
+  failed under umask 0002: its data directory was group-writable, so
+  `update-release` stopped at the unsafe-path check before the check the test
+  asserts. The test creates the directory private, like `update-release`.
+  Acceptance: the suite passes under umask 0002 and 0022.
 - **T024** — Every v1.33.0 port build died in the `port-build / unit` job:
   shellcheck 0.12, which CI installs at run time, rejects `gh api … | grep -q .`
   (SC2337). The check also raced: with `pipefail`, `grep -q` exiting after the
