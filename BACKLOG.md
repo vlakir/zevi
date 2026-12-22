@@ -10,6 +10,10 @@ Format: `- **T<NNN>** — [<date found>] description`, optionally followed by
 
 ## Items
 
+- **T031** — [2026-12-22] The desktop entry inherited from upstream registers
+  `x-scheme-handler/zed`, so an installed Zevi competes with Zed for `zed://`
+  links. Product decision: drop the handler, or keep it as Zed-compatible.
+  — found in T027.
 - **T025** — [2026-12-18] Pin the lint tools in CI: `build.yml` runs
   `pipx install shellcheck-py` / `actionlint-py` unpinned, so a new shellcheck
   release can turn a release run red at the worst moment (0.12.0 added SC2337

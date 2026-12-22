@@ -15,6 +15,15 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T028** — The v1.33.0 port lost the rebranding patch without any check
+  noticing: the agent took upstream `script/bundle-linux` for a forbidden
+  release script, reverted its port and the harness accepted what was left (a
+  README line from Zed's own PR rules). `PORTING.md` and the agent prompt now
+  say upstream scripts are ported like any other file and Zed's PR rules do
+  not apply; `port-agent` rejects a port that leaves a file of the original
+  patch untouched (a file upstream deleted is exempt). Acceptance: tests for
+  a reverted and a partial port (both rejected, red without the check) and
+  for a file deleted upstream (accepted).
 - **T030** — `test_does_not_replace_regular_current_or_follow_a_symlink_lock`
   failed under umask 0002: its data directory was group-writable, so
   `update-release` stopped at the unsafe-path check before the check the test

@@ -157,7 +157,8 @@ configuration via `OPENCODE_CONFIG_CONTENT`; PlusVibe is a custom
 - per-attempt timeout (`PORT_AGENT_ATTEMPT_TIMEOUT`, default 2700 s);
 - errors (429/5xx/quota/timeout) or a failed validation move on to the next
   model; validation = regenerated patch applies in series, no forbidden paths
-  (`rust-toolchain*`, `.cargo/`, `.github/`), `cargo metadata --locked`,
+  (`rust-toolchain*`, `.cargo/`, `.github/`), every file of the original patch
+  is still changed (unless upstream deleted it), `cargo metadata --locked`,
   `cargo check` of the touched crates;
 - the Markdown report (which model did what) goes to the job summary, the PR
   and, on failure, the issue.
