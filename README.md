@@ -32,7 +32,10 @@ More features are welcome: each one is a separate patch (see
 ## Install (Linux x86_64)
 
 Requires the [GitHub CLI](https://cli.github.com/) (`gh auth login`), which is
-used to verify each release's build attestation.
+used to verify each release's build attestation. Distribution packages can be
+too old for that (Ubuntu ships gh 2.46, which has no `gh attestation`): install
+gh from GitHub's own [package repositories](https://github.com/cli/cli#installation).
+`update-release` refuses to install anything with a gh that cannot verify.
 
 ```sh
 git clone https://github.com/vlakir/zevi.git

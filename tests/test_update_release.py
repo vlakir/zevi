@@ -47,6 +47,16 @@ if args[:2] == ["release", "download"]:
     for name in patterns:
         shutil.copy(root / "releases" / tag / name, target / name)
     sys.exit(0)
+if args[:2] == ["attestation", "verify"] and "--help" in args:
+    gh_version = os.environ.get("FAKE_GH_VERSION", "current")
+    if gh_version == "no-attestation":
+        print('unknown command "attestation" for "gh"\n\nAvailable commands:\n  workflow', file=sys.stderr)
+        sys.exit(1)
+    options = ["--repo", "--signer-workflow", "--source-ref", "--deny-self-hosted-runners"]
+    if gh_version == "no-source-ref":
+        options.remove("--source-ref")
+    print("Verify the integrity and provenance of an artifact\n\nFLAGS\n" + "\n".join(options))
+    sys.exit(0)
 if args[:2] == ["attestation", "verify"]:
     if os.environ.get("FAKE_GH_ATTEST", "ok") != "ok":
         print("no matching attestations found", file=sys.stderr)
@@ -205,7 +215,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(os.readlink(self.current), r"^releases/v1\.32\.0-zevi\.1-[^/]+/app$")
         self.assertTrue((self.current / "bin" / "zevi").is_file())
-        attest = [call for call in self.calls() if call[:2] == ["attestation", "verify"]]
+        attest = [call for call in self.calls() if call[:2] == ["attestation", "verify"] and "--help" not in call]
         self.assertEqual(len(attest), 1)
         self.assertIn("--repo", attest[0])
         self.assertIn(f"{REPO}/.github/workflows/update.yml", attest[0])
@@ -226,7 +236,7 @@ class UpdateReleaseTest(unittest.TestCase):
         self.publish("v1.2.3-zevi.1")
         result = self.run_update(EXPECT_REPO="vlakir/zevi")
         self.assertEqual(result.returncode, 0, result.stderr)
-        attest = [call for call in self.calls() if call[:2] == ["attestation", "verify"]]
+        attest = [call for call in self.calls() if call[:2] == ["attestation", "verify"] and "--help" not in call]
         self.assertIn("vlakir/zevi/.github/workflows/update.yml", attest[0])
 
     def test_rejects_invalid_repository(self):
@@ -302,6 +312,24 @@ class UpdateReleaseTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("gh auth login", result.stderr)
         self.assertFalse(self.current.exists())
+
+    def test_gh_without_attestation_support_fails_closed(self):
+        previous = self.install_initial()
+        before = set(self.releases.iterdir())
+        self.publish("v1.3.0-zevi.1")
+        (self.gh / "calls.log").unlink()
+        result = self.run_update("--repo", REPO, FAKE_GH_VERSION="no-attestation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks the command itself", result.stderr)
+        self.assertIn("install a current gh", result.stderr)
+        self.assert_unchanged(previous, before)
+        result = self.run_update("--repo", REPO, FAKE_GH_VERSION="no-source-ref")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks --source-ref", result.stderr)
+        self.assert_unchanged(previous, before)
+        # Nothing was downloaded or verified with an unsuitable gh.
+        self.assertEqual([call[:2] for call in self.calls() if call[0] != "auth"],
+                         [["attestation", "verify"]] * 2)
 
     def test_smoke_check_failure_keeps_current(self):
         previous = self.install_initial()
