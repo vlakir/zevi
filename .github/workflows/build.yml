@@ -384,7 +384,7 @@ jobs:
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           ZED_ALLOW_EMULATED_GPU: '1'
-        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 30 --app-id dev.zevi.Zevi --artifacts "$SMOKE/smoke" "$SMOKE/app/zevi.app"
+        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 30 --app-id dev.zevi.Zevi --data-name zevi --artifacts "$SMOKE/smoke" "$SMOKE/app/zevi.app"
       - name: Run File from the project panel
         # Passed 10/10 locally; blocking only once proven on hosted runners
         # (set the repository variable ZEVI_SMOKE_RUN_FILE=required).

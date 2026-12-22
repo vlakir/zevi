@@ -19,7 +19,9 @@ and `CHANGELOG.md` + 1; IDs are never reused.
   had reduced `0001` to a README line, so `v1.33.0-zevi.1` ran as stock Zed
   (app id `dev.zed.Zed`, Zed's data directories, `zed` binaries). Ported by
   hand; `StartupWMClass` in the desktop entry; `gui-smoke` checks `WM_CLASS`
-  against the desktop entry and `--app-id dev.zevi.Zevi` in CI. Acceptance:
+  against the desktop entry and `--app-id dev.zevi.Zevi` in CI, and with
+  `--data-name zevi` that the editor creates `$XDG_CACHE_HOME/zevi` (its
+  directories are not Zed's). Acceptance:
   the series applies to v1.33.0; the CI bundle has `bin/zevi`,
   `libexec/zevi-editor` and `dev.zevi.Zevi.desktop`; gui-smoke passes with the
   new check and fails on `v1.33.0-zevi.1`.

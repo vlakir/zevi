@@ -2,7 +2,7 @@
 # GUI smoke test of an application bundle in a private Xvfb server.
 #
 # usage: gui-smoke [--seconds N] [--timeout N] [--run-file] [--app-id ID]
-#                  [--artifacts DIR] APP_DIR
+#                  [--data-name NAME] [--artifacts DIR] APP_DIR
 #
 # Checks, in an isolated HOME/XDG environment with its own --user-data-dir:
 #   1. the CLI starts the editor and a visible top-level window of the editor
@@ -11,8 +11,13 @@
 #      bundle's desktop entry (<WM_CLASS>.desktop, and its StartupWMClass if
 #      set), so desktop docks match the window to this application; with
 #      --app-id it must also equal ID;
-#   3. the editor stays alive for --seconds more;
-#   4. with --run-file (experimental): runs a project script through the
+#   3. with --data-name: the editor created its temp directory
+#      $XDG_CACHE_HOME/NAME. Zed derives it, like its config and data
+#      directories and single-instance socket, from its app name, and
+#      --user-data-dir does not move it, so a build that would share Zed's
+#      directories (~/.config/zed, ~/.local/share/zed) fails here;
+#   4. the editor stays alive for --seconds more;
+#   5. with --run-file (experimental): runs a project script through the
 #      project panel's "Run '<file>'" context menu entry and waits for the
 #      file the script writes.
 # Software Vulkan (lavapipe) is used when no VK_ICD_FILENAMES is given.
@@ -27,6 +32,7 @@ seconds=20
 timeout=120
 run_file=false
 app_id=
+data_name=
 artifacts=
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -34,13 +40,15 @@ while [[ $# -gt 0 ]]; do
         --timeout) timeout=$2; shift 2 ;;
         --run-file) run_file=true; shift ;;
         --app-id) app_id=$2; shift 2 ;;
+        --data-name) data_name=$2; shift 2 ;;
         --artifacts) artifacts=$2; shift 2 ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         -*) die "unknown option: $1" ;;
         *) break ;;
     esac
 done
-[[ $# == 1 ]] || die "usage: $prog [--seconds N] [--timeout N] [--run-file] [--app-id ID] [--artifacts DIR] APP_DIR"
+[[ $# == 1 ]] || die "usage: $prog [--seconds N] [--timeout N] [--run-file] [--app-id ID] [--data-name NAME] [--artifacts DIR] APP_DIR"
+[[ -z $data_name || $data_name =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "--data-name must be a lowercase directory name"
 [[ $seconds =~ ^[1-9][0-9]*$ && $timeout =~ ^[1-9][0-9]*$ ]] || die "--seconds and --timeout must be positive integers"
 app=$(realpath -e -- "$1") || die "no application bundle: $1"
 for tool in Xvfb xdotool xprop timeout tail pgrep; do
@@ -164,6 +172,15 @@ log "WM_CLASS $wm_class, desktop entry $desktop_id.desktop${startup_wm_class:+, 
 [[ -z $startup_wm_class || $startup_wm_class == "$wm_class" ]] ||
     die "StartupWMClass '$startup_wm_class' in $desktop_id.desktop does not match WM_CLASS '$wm_class'"
 [[ -z $app_id || $wm_class == "$app_id" ]] || die "WM_CLASS '$wm_class' is not the expected app id '$app_id'"
+
+# The editor creates its directories at startup, before it opens a window.
+if [[ -n $data_name ]]; then
+    created=$(find "$XDG_CACHE_HOME" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null || true)
+    created=${created% }
+    log "directories in XDG_CACHE_HOME: ${created:-none}"
+    [[ -d $XDG_CACHE_HOME/$data_name ]] ||
+        die "the editor did not create \$XDG_CACHE_HOME/$data_name (found: ${created:-none}); its app name is not '$data_name'"
+fi
 
 # Alive check: tail --pid returns early only if the process exits.
 if timeout "$seconds" tail --pid="$editor_pid" -f /dev/null; then
