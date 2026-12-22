@@ -15,6 +15,15 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T020** — `update-release` failed on the dev box with
+  `gh attestation verify failed: workflow`: Ubuntu's gh 2.46 has no
+  `attestation` command, and only the last line of its command list reached
+  the message. Before downloading, `update-release` now checks that
+  `gh attestation verify` offers every option the verification uses and
+  otherwise stops with how to get a current gh; missing and unauthenticated
+  gh were already covered. README names the requirement. Acceptance: tests
+  for a gh without the command and without one option (fail closed, nothing
+  downloaded); README updated.
 - **T028** — The v1.33.0 port lost the rebranding patch without any check
   noticing: the agent took upstream `script/bundle-linux` for a forbidden
   release script, reverted its port and the harness accepted what was left (a

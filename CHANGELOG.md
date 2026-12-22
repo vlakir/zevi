@@ -10,6 +10,9 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- `update-release` explains an outdated gh (no `gh attestation verify` or
+  missing options, e.g. Ubuntu's 2.46) instead of failing with a fragment of
+  gh's usage text, before downloading anything (T020).
 - The patch port rejects a port that leaves a file of the original patch
   untouched, and `PORTING.md` no longer reads as forbidding upstream
   `script/bundle-linux`: this is how the v1.33.0 port reduced the rebranding

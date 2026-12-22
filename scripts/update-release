@@ -325,9 +325,27 @@ def gh(*args, timeout=120, capture=True):
     return result.stdout
 
 
+# Options of `gh attestation verify` that verify_attestation relies on.
+ATTESTATION_OPTIONS = ("--signer-workflow", "--source-ref", "--deny-self-hosted-runners")
+
+
 def require_gh():
     if shutil.which("gh") is None:
         gh("--version")  # raises the explanatory error
+    # Old distribution packages (e.g. gh 2.46 in Ubuntu) have no `attestation`
+    # command; gh then prints its command list and the failure is unreadable.
+    try:
+        usage = gh("attestation", "verify", "--help", timeout=30)
+    except UpdateError:
+        usage = ""
+    missing = [option for option in ATTESTATION_OPTIONS if option not in usage]
+    if missing:
+        raise UpdateError(
+            "this gh cannot verify release attestations (`gh attestation verify` "
+            f"lacks {', '.join(missing) if usage else 'the command itself'}); install a current gh "
+            "from https://github.com/cli/cli#installation (distribution packages can be too old; "
+            "refusing to install unverified builds)"
+        )
     try:
         gh("auth", "status", "--hostname", "github.com", capture=False, timeout=30)
     except UpdateError:
