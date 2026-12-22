@@ -265,6 +265,33 @@ def opencode_config(models):
     return config
 
 
+def patch_files(patch_text):
+    """Files a patch changes, from its diff headers: {path: created by the patch}."""
+    files = {}
+    current = None
+    for line in patch_text.splitlines():
+        header = re.match(r"^diff --git a/(\S+) b/(\S+)$", line)
+        if header:
+            current = header.group(2)
+            files[current] = False
+        elif current is not None and line.startswith("new file mode "):
+            files[current] = True
+    return files
+
+
+def dropped_files(original_text, changed, base):
+    """Files of the original patch that the port leaves untouched.
+
+    A file the original only modified is exempt when it no longer exists
+    upstream (there is nothing left to change); a file it created is not.
+    """
+    changed = set(changed)
+    return sorted(
+        path for path, created in patch_files(original_text).items()
+        if path not in changed and (created or (Path(base) / path).exists())
+    )
+
+
 def touched_crates(source, patch_text):
     crates = set()
     for match in re.finditer(r"^\+\+\+ b/crates/([^/\s]+)/", patch_text, re.MULTILINE):
@@ -501,6 +528,11 @@ class Porter:
         if bad:
             raise PortError(f"the agent changed forbidden paths: {', '.join(bad)}")
         original_text = original.read_text(encoding="utf-8", errors="replace")
+        # An agent that gives up (or reverts) must not pass as a port: every
+        # file of the original patch is still part of the change.
+        dropped = dropped_files(original_text, files, base)
+        if dropped:
+            raise PortError(f"the port drops files of the original patch: {', '.join(dropped)}")
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(attempt_dir), "LC_ALL": "C",
             "GIT_COMMITTER_NAME": "Zevi port agent", "GIT_COMMITTER_EMAIL": "zevi-port@invalid",
@@ -622,7 +654,10 @@ class Porter:
         lines += [
             "Edit the files of the current directory so that it contains the change of the original patch",
             "adapted to this Zed version, with the same behavior. Do not touch other patches,",
-            "CI workflows, secrets, rust-toolchain or .cargo. Finish with a short summary of what you changed.",
+            "CI workflows, secrets, rust-toolchain or .cargo. Upstream files such as script/bundle-linux",
+            "are part of Zed: port the original patch's changes to them. Every file the original patch",
+            "changes must be changed by the port (unless it no longer exists upstream), otherwise it is",
+            "rejected. Finish with a short summary of what you changed.",
         ]
         return "\n".join(lines)
 

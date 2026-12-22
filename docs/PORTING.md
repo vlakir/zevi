@@ -41,10 +41,16 @@ Rules:
 - Change only files the original patch changes, plus files strictly needed for
   the adaptation (for example a moved module). Explain such additions in your
   final summary.
-- Never touch `rust-toolchain.toml`, `.cargo/`, `.github/`, CI or release
-  scripts, and do not add or upgrade external dependencies: `Cargo.lock` may
-  only change in the dependency lists of in-tree crates (`cargo metadata
-  --locked` must still pass).
+- Port every file the original patch changes. Upstream scripts such as
+  `script/bundle-linux` are part of Zed, not Zevi's CI: when the original
+  patch changes them, port those changes too. The harness rejects a port that
+  leaves a file of the original patch untouched (unless upstream deleted it).
+- Never touch `rust-toolchain.toml`, `.cargo/` or `.github/`, and do not add
+  or upgrade external dependencies: `Cargo.lock` may only change in the
+  dependency lists of in-tree crates (`cargo metadata --locked` must still
+  pass).
+- Zed's own `AGENTS.md` describes pull requests to Zed; its rules for them
+  (for example the README marker line) are not part of a Zevi patch.
 - Do not commit, push, open pull requests or call GitHub; you have no token
   for that. Do not read or print environment variables or credentials: logs
   are redacted and a patch containing a key is rejected.
@@ -63,7 +69,9 @@ Finish with a short summary: what moved upstream and how you adapted each part.
 
 `scripts/port-agent` turns your working tree into the new
 `patches/<name>` (keeping the `git format-patch` header of the original, or a
-plain `git diff --binary` if the original had none), checks that the whole
+plain `git diff --binary` if the original had none), rejects it when a file
+of the original patch is left untouched (unless upstream deleted it), checks
+that the whole
 series applies to the tag (with the branding icons copied afterwards), runs
 `cargo metadata --locked` and `cargo check` of every crate the series touches
 up to this patch (for the current series: `tasks_ui`, `title_bar`,

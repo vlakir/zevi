@@ -10,6 +10,10 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- The patch port rejects a port that leaves a file of the original patch
+  untouched, and `PORTING.md` no longer reads as forbidding upstream
+  `script/bundle-linux`: this is how the v1.33.0 port reduced the rebranding
+  patch to a README line and still passed (T028).
 - The update-release tests pass under a group-writable umask (0002) too (T030).
 - CI lint passes again under current shellcheck: the release job no longer
   pipes into `grep -q` (SC2337; with `pipefail` the early exit could make the

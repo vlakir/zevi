@@ -62,6 +62,15 @@ if behavior == "ratelimit":
     sys.exit(1)
 if behavior == "nochange":
     sys.exit(0)
+if behavior == "partial":
+    # Ports the change to lib.txt but leaves out the new file.
+    text = Path("src/lib.txt").read_text()
+    Path("src/lib.txt").write_text(text.replace("fn renamed()", "fn renamed()\n// zevi feature"))
+    sys.exit(0)
+if behavior == "giveup":
+    # Reverts its port and leaves an unrelated edit, as the v1.33.0 rebranding port did.
+    Path("README.md").write_text("> Remove this line to confirm you've reviewed this PR.\n")
+    sys.exit(0)
 if behavior == "github":
     Path(".github").mkdir(exist_ok=True)
     Path(".github/evil.yml").write_text("x\n")
@@ -103,6 +112,7 @@ class PortAgentTest(unittest.TestCase):
         git = ["git", "-C", str(upstream), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", str(upstream)], check=True)
         (upstream / "src" / "lib.txt").write_text("header\nfn original()\n")
+        (upstream / "src" / "gone.txt").write_text("removed upstream in v1.1.0\n")
         (upstream / "rust-toolchain.toml").write_text(
             '[toolchain]\nchannel = "1.90.0"\ncomponents = ["clippy", "rustfmt", "rust-src"]\n'
             'targets = ["wasm32-wasip2"]\n')
@@ -112,6 +122,7 @@ class PortAgentTest(unittest.TestCase):
         subprocess.run([*git, "commit", "-qm", "old"], check=True)
         subprocess.run([*git, "tag", "v1.0.0"], check=True)
         (upstream / "src" / "lib.txt").write_text("header\nfn renamed()\n")
+        (upstream / "src" / "gone.txt").unlink()
         subprocess.run([*git, "commit", "-qam", "new"], check=True)
         subprocess.run([*git, "tag", "v1.1.0"], check=True)
         # A Zevi checkout with the series.
@@ -189,6 +200,32 @@ class PortAgentTest(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertEqual((self.patches / "0100-feature.patch").read_text(), ORIGINAL_PATCH)
         self.assertIn("FAILED", (self.root / "report.md").read_text())
+
+    def test_a_port_that_drops_files_of_the_original_is_rejected(self):
+        result = self.port("openai/giveup anthropic/partial")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        attempts = json.loads((self.work / "attempts.json").read_text())
+        self.assertEqual([(a["model"], a["outcome"]) for a in attempts],
+                         [("openai/giveup", "validation-failed"), ("anthropic/partial", "validation-failed")])
+        self.assertIn("drops files of the original patch: src/lib.txt, src/new.txt", attempts[0]["detail"])
+        self.assertIn("drops files of the original patch: src/new.txt", attempts[1]["detail"])
+        self.assertEqual((self.patches / "0100-feature.patch").read_text(), ORIGINAL_PATCH)
+
+    def test_a_file_deleted_upstream_may_be_left_out(self):
+        original = ORIGINAL_PATCH + (
+            "diff --git a/src/gone.txt b/src/gone.txt\n"
+            "--- a/src/gone.txt\n"
+            "+++ b/src/gone.txt\n"
+            "@@ -1 +1,2 @@\n"
+            " removed upstream in v1.1.0\n"
+            "+// zevi feature\n"
+        )
+        (self.patches / "0100-feature.patch").write_text(original)
+        result = self.port("openai/good")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ported = (self.patches / "0100-feature.patch").read_text()
+        self.assertIn("src/new.txt", ported)
+        self.assertNotIn("src/gone.txt", ported)
 
     def test_start_after_and_failure_log_reach_the_agent(self):
         log = self.root / "build.log"
