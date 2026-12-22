@@ -10,6 +10,7 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- The update-release tests pass under a group-writable umask (0002) too (T030).
 - CI lint passes again under current shellcheck: the release job no longer
   pipes into `grep -q` (SC2337; with `pipefail` the early exit could make the
   "revision already released" check fail on SIGPIPE), so the `unit` job no

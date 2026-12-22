@@ -412,7 +412,10 @@ class UpdateReleaseTest(unittest.TestCase):
 
     def test_does_not_replace_regular_current_or_follow_a_symlink_lock(self):
         self.publish("v1.3.0-zevi.1")
-        self.data.mkdir(parents=True)
+        # Private like the directories update-release creates (umask 077), so
+        # the result does not depend on the caller's umask.
+        self.data.parent.mkdir(mode=0o700)
+        self.data.mkdir(mode=0o700)
         self.current.write_text("keep me", encoding="utf-8")
         result = self.run_update("--repo", REPO)
         self.assertIn("non-symlink", result.stderr)
