@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Rust tests and clippy for the crates changed by the Zevi patches.
+# rustfmt of the patched tree, Rust tests and clippy for the crates changed by
+# the Zevi patches.
 #
 # usage: ci-tests SRC_DIR
 #   SRC_DIR is a Zed checkout prepared by scripts/apply-patches.
@@ -23,7 +24,7 @@ toolchain=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+
 export RUSTUP_TOOLCHAIN=$toolchain
 # CI installs the toolchain beforehand as root (read-only for this account).
 if [[ ${ZEVI_TOOLCHAIN_PREINSTALLED:-} != 1 ]]; then
-    rustup toolchain install "$toolchain" --profile minimal --component clippy --no-self-update
+    rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt --no-self-update
 fi
 export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
 
@@ -57,6 +58,8 @@ tested() {
 }
 
 set -o pipefail
+# Upstream releases are rustfmt-clean, so any difference comes from a patch.
+run cargo fmt --all -- --check
 tested cargo test --locked -p tasks_ui -p title_bar -p project_panel -p project --lib -- \
     run_profile:: run_file:: run_configuration run_configurations:: test_run_file_context_menu_entry
 tested cargo test --locked -p tasks_ui --lib

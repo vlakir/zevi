@@ -25,6 +25,12 @@ and `CHANGELOG.md` + 1; IDs are never reused.
   the series applies to v1.33.0; the CI bundle has `bin/zevi`,
   `libexec/zevi-editor` and `dev.zevi.Zevi.desktop`; gui-smoke passes with the
   new check and fails on `v1.33.0-zevi.1`.
+- **T029** — Nothing checked the formatting of the patches, and the automatic
+  v1.33.0 port left `0002` unformatted (`crates/tasks_ui/src/tasks_ui.rs`, one
+  `use` line). `ci-tests` runs `cargo fmt --all -- --check` on the patched tree
+  (rustfmt is installed with the toolchain) and `0002` is reformatted.
+  Acceptance: the check passes on the series and fails on the previous
+  `0002`.
 - **T020** — `update-release` failed on the dev box with
   `gh attestation verify failed: workflow`: Ubuntu's gh 2.46 has no
   `attestation` command, and only the last line of its command list reached

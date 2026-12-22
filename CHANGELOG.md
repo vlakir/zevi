@@ -21,6 +21,8 @@ GitHub, not here.
   GUI smoke test now requires the window's `WM_CLASS` to be `dev.zevi.Zevi`
   and to match the bundle's desktop entry, and the editor to create its
   directories under the name `zevi` (T027).
+- CI checks that the patched tree is rustfmt-clean; `0002` is reformatted
+  after the automatic v1.33.0 port (T029).
 - `update-release` explains an outdated gh (no `gh attestation verify` or
   missing options, e.g. Ubuntu's 2.46) instead of failing with a fragment of
   gh's usage text, before downloading anything (T020).
