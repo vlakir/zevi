@@ -10,6 +10,8 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- CI checks that the patched tree is rustfmt-clean; `0002` is reformatted
+  after the automatic v1.33.0 port (T029).
 - `update-release` explains an outdated gh (no `gh attestation verify` or
   missing options, e.g. Ubuntu's 2.46) instead of failing with a fragment of
   gh's usage text, before downloading anything (T020).

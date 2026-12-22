@@ -15,6 +15,12 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T029** — Nothing checked the formatting of the patches, and the automatic
+  v1.33.0 port left `0002` unformatted (`crates/tasks_ui/src/tasks_ui.rs`, one
+  `use` line). `ci-tests` runs `cargo fmt --all -- --check` on the patched tree
+  (rustfmt is installed with the toolchain) and `0002` is reformatted.
+  Acceptance: the check passes on the series and fails on the previous
+  `0002`.
 - **T020** — `update-release` failed on the dev box with
   `gh attestation verify failed: workflow`: Ubuntu's gh 2.46 has no
   `attestation` command, and only the last line of its command list reached
