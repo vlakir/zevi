@@ -18,6 +18,7 @@ files=(
     .github/workflows/build.yml
     scripts/apply-patches
     scripts/build-release
+    scripts/check-desktop-entry
     scripts/ci-setup-linux
     patches/series
 )

@@ -15,6 +15,30 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T031** — The desktop entry inherited from upstream registered
+  `x-scheme-handler/zed`, so an installed Zevi competed with Zed for `zed://`
+  links. Decision: drop it (`DECISIONS.md`, 2026-12-23); the rebranding patch
+  removes the scheme from `MimeType`, and `build-release` runs
+  `scripts/check-desktop-entry`, which fails on any `x-scheme-handler/*`.
+  Acceptance: the CI bundle's desktop entry has no URL scheme and keeps
+  `text/plain` and the `--new` action; the check fails on the upstream
+  entry (unit test).
+- **T027** — Restore the rebranding patch for Zed v1.33.0: the automatic port
+  had reduced `0001` to a README line, so `v1.33.0-zevi.1` ran as stock Zed
+  (app id `dev.zed.Zed`, Zed's data directories, `zed` binaries). Ported by
+  hand; `StartupWMClass` in the desktop entry; `gui-smoke` checks `WM_CLASS`
+  against the desktop entry and `--app-id dev.zevi.Zevi` in CI, and with
+  `--data-name zevi` that the editor creates `$XDG_CACHE_HOME/zevi` (its
+  directories are not Zed's). Acceptance:
+  the series applies to v1.33.0; the CI bundle has `bin/zevi`,
+  `libexec/zevi-editor` and `dev.zevi.Zevi.desktop`; gui-smoke passes with the
+  new check and fails on `v1.33.0-zevi.1`.
+- **T029** — Nothing checked the formatting of the patches, and the automatic
+  v1.33.0 port left `0002` unformatted (`crates/tasks_ui/src/tasks_ui.rs`, one
+  `use` line). `ci-tests` runs `cargo fmt --all -- --check` on the patched tree
+  (rustfmt is installed with the toolchain) and `0002` is reformatted.
+  Acceptance: the check passes on the series and fails on the previous
+  `0002`.
 - **T020** — `update-release` failed on the dev box with
   `gh attestation verify failed: workflow`: Ubuntu's gh 2.46 has no
   `attestation` command, and only the last line of its command list reached

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Check the desktop entry of a Zevi bundle.
+#
+# usage: check-desktop-entry DESKTOP_FILE
+#
+# Zevi registers no URL scheme: zed:// links belong to Zed and must keep
+# opening in Zed, so the entry must not claim x-scheme-handler/zed (or any
+# other x-scheme-handler/*). Files passed on the command line still open:
+# Exec, the NewWorkspace action and the other MIME types are not checked
+# here. Used by build-release on the built bundle.
+set -euo pipefail
+export LC_ALL=C
+
+prog=${0##*/}
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 1; }
+
+[[ $# == 1 ]] || { printf 'usage: %s DESKTOP_FILE\n' "$prog" >&2; exit 2; }
+desktop=$1
+[[ -f $desktop && -r $desktop ]] || die "no desktop entry: $desktop"
+
+handlers=$(sed -n 's/^MimeType[[:space:]]*=[[:space:]]*//p' "$desktop" |
+    tr ';' '\n' | sed -n 's/^[[:space:]]*\(x-scheme-handler\/[^[:space:]]*\).*$/\1/Ip' |
+    paste -sd' ')
+[[ -z $handlers ]] ||
+    die "${desktop##*/} registers URL scheme handlers ($handlers); zed:// links must open in Zed, not Zevi"

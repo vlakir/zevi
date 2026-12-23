@@ -1,4 +1,4 @@
-From c2fda8758611d057f5407ede381efc66893625fe Mon Sep 17 00:00:00 2001
+From d06bc5bf90e622ab07db7b4c73e4ee1bb872d8bb Mon Sep 17 00:00:00 2001
 From: zevi <zevi@localhost>
 Date: Tue, 15 Dec 2026 11:54:44 +0000
 Subject: [PATCH] Add PyCharm-style run configurations
@@ -17,12 +17,12 @@ Subject: [PATCH] Add PyCharm-style run configurations
  .../src/run_configuration_settings.rs         |  737 +++++++++++
  .../tasks_ui/src/run_configurations_dialog.rs |  153 +++
  crates/tasks_ui/src/run_file.rs               |  600 +++++++++
- crates/tasks_ui/src/tasks_ui.rs               |  127 +-
+ crates/tasks_ui/src/tasks_ui.rs               |  129 +-
  crates/title_bar/src/run_configurations.rs    |  331 +++++
  crates/title_bar/src/title_bar.rs             |   21 +-
  crates/workspace/src/workspace.rs             |    4 +
  crates/zed_actions/src/lib.rs                 |   22 +
- 18 files changed, 4475 insertions(+), 11 deletions(-)
+ 18 files changed, 4477 insertions(+), 11 deletions(-)
  create mode 100644 crates/project/src/run_profile.rs
  create mode 100644 crates/project/src/run_profile_python.sh
  create mode 100644 crates/tasks_ui/src/run_configuration_editor.rs
@@ -4163,7 +4163,7 @@ index 0000000..f47f61e
 +    }
 +}
 diff --git a/crates/tasks_ui/src/tasks_ui.rs b/crates/tasks_ui/src/tasks_ui.rs
-index 43736ea..b307448 100644
+index 43736ea..10f78ba 100644
 --- a/crates/tasks_ui/src/tasks_ui.rs
 +++ b/crates/tasks_ui/src/tasks_ui.rs
 @@ -15,6 +15,10 @@ use tree_sitter::{Query, StreamingIterator as _};
@@ -4213,7 +4213,7 @@ index 43736ea..b307448 100644
                  .register_action(move |workspace, action: &modal::Rerun, window, cx| {
                      if let Some((task_source_kind, mut last_scheduled_task)) = workspace
                          .project()
-@@ -538,13 +571,15 @@ fn worktree_context(worktree_abs_path: &Path) -> TaskContext {
+@@ -538,13 +571,17 @@ fn worktree_context(worktree_abs_path: &Path) -> TaskContext {
  #[cfg(test)]
  mod tests {
      use std::{
@@ -4226,11 +4226,13 @@ index 43736ea..b307448 100644
  
      use editor::{Editor, MultiBufferOffset, SelectionEffects};
 -    use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal, VisualTestContext};
-+    use gpui::{AppContext as _, Entity, Subscription, TestAppContext, UpdateGlobal, VisualTestContext};
++    use gpui::{
++        AppContext as _, Entity, Subscription, TestAppContext, UpdateGlobal, VisualTestContext,
++    };
      use language::{Language, LanguageConfig};
      use managed_resources::ManagedResourceStore;
      use project::{
-@@ -1468,4 +1503,94 @@ mod tests {
+@@ -1468,4 +1505,94 @@ mod tests {
              state
          })
      }

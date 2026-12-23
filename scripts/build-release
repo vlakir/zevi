@@ -239,6 +239,8 @@ desktop=$(one "desktop entry" "$stage"/share/applications/*.desktop)
 [[ -x $cli && -x $editor && -s $stage/licenses.md ]] || die "incomplete upstream application bundle"
 icon=$(sed -n 's/^Icon=//p' "$desktop" | head -n1)
 [[ $icon =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected Icon= in ${desktop##*/}: '$icon'"
+# zed:// links belong to Zed: the entry must not register URL schemes.
+"$repo/scripts/check-desktop-entry" "$desktop" || die "the bundle desktop entry claims a URL scheme"
 for asset in \
     "share/icons/hicolor/512x512/apps/$icon.png" \
     "share/icons/hicolor/1024x1024/apps/$icon.png"; do

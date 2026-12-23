@@ -351,11 +351,11 @@ jobs:
         with:
           name: ${{ needs.bundle.outputs.artifact }}
           path: dist
-      - name: Install Xvfb, xdotool, ImageMagick and Mesa (lavapipe)
+      - name: Install Xvfb, xdotool, xprop, ImageMagick and Mesa (lavapipe)
         run: |
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            xvfb xdotool imagemagick mesa-vulkan-drivers libvulkan1 libegl1 \
+            xvfb xdotool x11-utils imagemagick mesa-vulkan-drivers libvulkan1 libegl1 \
             libxkbcommon-x11-0 libx11-xcb1 libxcb1 libfontconfig1 libwayland-client0 libasound2t64
       # The editor under test is built from (possibly agent-written) patches:
       # it runs as an account without sudo that cannot read the runner's
@@ -384,7 +384,7 @@ jobs:
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
           ZED_ALLOW_EMULATED_GPU: '1'
-        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 30 --artifacts "$SMOKE/smoke" "$SMOKE/app/zevi.app"
+        run: scripts/run-isolated zevismoke -- "$SMOKE/bin/gui-smoke" --seconds 30 --app-id dev.zevi.Zevi --data-name zevi --artifacts "$SMOKE/smoke" "$SMOKE/app/zevi.app"
       - name: Run File from the project panel
         # Passed 10/10 locally; blocking only once proven on hosted runners
         # (set the repository variable ZEVI_SMOKE_RUN_FILE=required).

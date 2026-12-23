@@ -10,6 +10,22 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- Zevi no longer registers itself for `zed://` links: they open in Zed again.
+  The desktop entry inherited from upstream claimed `x-scheme-handler/zed`;
+  the release build now fails if the entry registers any URL scheme (T031).
+- Zevi is Zevi again on Zed v1.33.0. The automatic port of the rebranding
+  patch had kept only a stray README line (the agent took upstream's
+  `script/bundle-linux` for a forbidden release script and reverted the port),
+  so `v1.33.0-zevi.1` was stock-branded Zed: it used `~/.config/zed` and
+  `~/.local/share/zed`, Zed's single-instance socket directory, the `zed`
+  binary names and the app id `dev.zed.Zed`, which made GNOME show its
+  windows under Zed's launcher. The patch is ported by hand; the desktop
+  entry also names its window class (`StartupWMClass=dev.zevi.Zevi`), and the
+  GUI smoke test now requires the window's `WM_CLASS` to be `dev.zevi.Zevi`
+  and to match the bundle's desktop entry, and the editor to create its
+  directories under the name `zevi` (T027).
+- CI checks that the patched tree is rustfmt-clean; `0002` is reformatted
+  after the automatic v1.33.0 port (T029).
 - `update-release` explains an outdated gh (no `gh attestation verify` or
   missing options, e.g. Ubuntu's 2.46) instead of failing with a fragment of
   gh's usage text, before downloading anything (T020).

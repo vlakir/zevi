@@ -104,7 +104,7 @@ if $with_toolchain; then
         "$work/rust-toolchain.toml")
     [[ -n $toolchain ]] || die "rust-toolchain.toml of $tag does not pin a Rust version"
     "$CARGO_HOME/bin/rustup" toolchain install "$toolchain" --profile minimal --no-self-update \
-        --component rust-src,clippy \
+        --component rust-src,clippy,rustfmt \
         --target wasm32-wasip2,wasm32-unknown-unknown,"$(uname -m)-unknown-linux-musl"
     chown -R root:root "$RUSTUP_HOME" "$CARGO_HOME"
     chmod -R go-w,a+rX "$RUSTUP_HOME" "$CARGO_HOME"
