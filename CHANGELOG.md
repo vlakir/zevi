@@ -10,6 +10,9 @@ GitHub, not here.
 ## [Unreleased]
 
 ### Fixed
+- Zevi no longer registers itself for `zed://` links: they open in Zed again.
+  The desktop entry inherited from upstream claimed `x-scheme-handler/zed`;
+  the release build now fails if the entry registers any URL scheme (T031).
 - Zevi is Zevi again on Zed v1.33.0. The automatic port of the rebranding
   patch had kept only a stray README line (the agent took upstream's
   `script/bundle-linux` for a forbidden release script and reverted the port),

@@ -14,12 +14,12 @@ Subject: [PATCH] Rebrand the Linux build as Zevi
  crates/workspace/src/welcome.rs        |  4 +--
  crates/workspace/src/workspace.rs      |  4 +--
  crates/zed/Cargo.toml                  |  4 +--
- crates/zed/resources/zed.desktop.in    |  5 +--
+ crates/zed/resources/zed.desktop.in    |  7 ++--
  crates/zed/resources/zevi/app-icon.svg | 17 ++++++++++
  crates/zed/src/zed.rs                  |  2 +-
  crates/zed/src/zed/app_menus.rs        |  8 ++---
  script/bundle-linux                    | 47 ++++++++++++++------------
- 15 files changed, 89 insertions(+), 71 deletions(-)
+ 15 files changed, 90 insertions(+), 72 deletions(-)
  create mode 100644 crates/zed/resources/zevi/app-icon.svg
 
 diff --git a/assets/images/zed_logo.svg b/assets/images/zed_logo.svg
@@ -258,10 +258,10 @@ index ba87694..3e3c91b 100644
  
  [[bin]]
 diff --git a/crates/zed/resources/zed.desktop.in b/crates/zed/resources/zed.desktop.in
-index eaace15..740d75b 100644
+index eaace15..8680ef1 100644
 --- a/crates/zed/resources/zed.desktop.in
 +++ b/crates/zed/resources/zed.desktop.in
-@@ -3,13 +3,14 @@ Version=1.0
+@@ -3,17 +3,18 @@ Version=1.0
  Type=Application
  Name=$APP_NAME
  GenericName=Text Editor
@@ -278,6 +278,11 @@ index eaace15..740d75b 100644
  # To add Zed to "Open Folder With..." context menu, add `inode/directory` to the MimeType field (semicolon separated)
  # Arch linux users have reported this setting Zed as default file browser. See https://github.com/zed-industries/zed/pull/39076 and related issues.
  # If this happens to you, an unconfirmed fix may be to install Arch's `gnome-defaults-list` package.
+-MimeType=text/plain;application/x-zerosize;x-scheme-handler/zed;
++MimeType=text/plain;application/x-zerosize;
+ Actions=NewWorkspace;
+ 
+ [Desktop Action NewWorkspace]
 diff --git a/crates/zed/resources/zevi/app-icon.svg b/crates/zed/resources/zevi/app-icon.svg
 new file mode 100644
 index 0000000..cef1356

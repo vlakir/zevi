@@ -6,6 +6,20 @@ links to the old one, which is marked "Superseded by <date>". Newest first.
 
 ## Decisions
 
+### 2026-12-23 — zed:// links stay with Zed
+
+- **Context:** upstream's desktop entry registers `x-scheme-handler/zed`, so
+  an installed Zevi competed with Zed for `zed://` links (T031). On Linux this
+  entry is the only registration: gpui's `register_url_scheme` is not
+  implemented there.
+- **Decision:** Zevi registers no URL scheme; `zed://` links open in Zed.
+  `zevi zed://…` on the command line still works.
+- **Alternatives:** keep the handler as Zed-compatible — rejected by the
+  owner: Zevi must not take over Zed's links or imply it is Zed.
+- **Consequences:** the rebranding patch drops `x-scheme-handler/zed` from
+  `MimeType`; `build-release` fails a bundle whose desktop entry claims any
+  URL scheme (`scripts/check-desktop-entry`).
+
 ### 2026-12-15 — Features must be generally useful
 
 - **Context:** Zevi started from one user's needs (PyCharm-style run

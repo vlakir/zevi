@@ -15,6 +15,14 @@ and `CHANGELOG.md` + 1; IDs are never reused.
 
 ## Done
 
+- **T031** — The desktop entry inherited from upstream registered
+  `x-scheme-handler/zed`, so an installed Zevi competed with Zed for `zed://`
+  links. Decision: drop it (`DECISIONS.md`, 2026-12-23); the rebranding patch
+  removes the scheme from `MimeType`, and `build-release` runs
+  `scripts/check-desktop-entry`, which fails on any `x-scheme-handler/*`.
+  Acceptance: the CI bundle's desktop entry has no URL scheme and keeps
+  `text/plain` and the `--new` action; the check fails on the upstream
+  entry (unit test).
 - **T027** — Restore the rebranding patch for Zed v1.33.0: the automatic port
   had reduced `0001` to a README line, so `v1.33.0-zevi.1` ran as stock Zed
   (app id `dev.zed.Zed`, Zed's data directories, `zed` binaries). Ported by
